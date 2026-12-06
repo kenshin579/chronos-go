@@ -126,6 +126,15 @@ func (k Keys) PeriodicDedupKey(qname, id string) string {
 	return k.QueueKeyPrefix(qname) + "pdedup:" + id
 }
 
+// ScheduleRunKey is the HASH key tracking an exclusive schedule's runs (see
+// WithSkipIfStillRunning): field "task" holds the ID of the task its last
+// enqueued trigger created, "skipped" counts the triggers skipped because that
+// task had not finished. It shares the queue hash tag so the periodic enqueue
+// script can check it, the dedup key and the previous task atomically.
+func (k Keys) ScheduleRunKey(qname, scheduleID string) string {
+	return k.QueueKeyPrefix(qname) + "sched-run:" + scheduleID
+}
+
 // ScheduleLastFiredKey is the STRING key holding the unix time a schedule last
 // fired, used to compute missed triggers across leader changes. It is global
 // (no queue hash tag) because a schedule is not tied to one queue's slot.

@@ -96,6 +96,12 @@ type TaskMessage struct {
 	// CompletedAt is the unix time the task finished successfully. Set only
 	// when the task is kept (Retention > 0).
 	CompletedAt int64 `json:"completed_at,omitempty"`
+	// RetryUntil, when non-zero, is the unix time a retry must start before: a
+	// failure whose next retry would start at or after it is dead-lettered
+	// instead. The scheduler sets it to a WithSkipIfStillRunning schedule's next
+	// trigger, so a failing run gives way to that trigger rather than holding it
+	// off through a long backoff.
+	RetryUntil int64 `json:"retry_until,omitzero"`
 
 	// Chain holds this task's pending successors: Chain[0] is enqueued when
 	// this task succeeds, carrying Chain[1:] as its own tail. Empty for tasks

@@ -3,6 +3,7 @@ package rdb
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -61,5 +62,79 @@ func TestLastFired_RoundTrip(t *testing.T) {
 	}
 	if !got.Equal(when) {
 		t.Errorf("lastFired = %v, want %v", got, when)
+	}
+}
+
+// An exclusive schedule skips a trigger while the task its previous trigger
+// enqueued has not reached a terminal state, counts the skip, and resumes once
+// that task is completed, archived or gone.
+func TestEnqueuePeriodicExclusive_SkipsWhileUnfinished(t *testing.T) {
+	client := testutil.NewRedis(t)
+	r := NewRDB(client, base.DefaultKeys)
+	ctx := context.Background()
+	const sched = "job:@every 1s#ab"
+
+	enqueue := func(unix int64) error {
+		id := fmt.Sprintf("%s:%d", sched, unix)
+		msg := &base.TaskMessage{ID: id, Kind: "job", Payload: []byte("{}"), Queue: "default"}
+		return r.EnqueuePeriodicExclusive(ctx, msg, id, sched, time.Minute)
+	}
+	setState := func(unix int64, st base.TaskState) {
+		t.Helper()
+		key := base.TaskKey("default", fmt.Sprintf("%s:%d", sched, unix))
+		if err := client.HSet(ctx, key, "state", int(st)).Err(); err != nil {
+			t.Fatalf("set state: %v", err)
+		}
+	}
+
+	if err := enqueue(100); err != nil {
+		t.Fatalf("first trigger: %v", err)
+	}
+	// Pending, active, waiting to retry: all still unfinished.
+	if err := enqueue(101); !errors.Is(err, ErrPreviousUnfinished) {
+		t.Fatalf("while pending: err=%v, want ErrPreviousUnfinished", err)
+	}
+	setState(100, base.StateActive)
+	if err := enqueue(102); !errors.Is(err, ErrPreviousUnfinished) {
+		t.Fatalf("while active: err=%v, want ErrPreviousUnfinished", err)
+	}
+	setState(100, base.StateRetry)
+	if err := enqueue(103); !errors.Is(err, ErrPreviousUnfinished) {
+		t.Fatalf("while retrying: err=%v, want ErrPreviousUnfinished", err)
+	}
+
+	// A skipped trigger still holds its dedup key, so a late leader cannot
+	// enqueue it afterwards.
+	setState(100, base.StateCompleted)
+	if err := enqueue(101); !errors.Is(err, ErrDuplicateTask) {
+		t.Fatalf("skipped trigger replayed: err=%v, want ErrDuplicateTask", err)
+	}
+
+	// Completed → the next trigger runs and becomes the one to watch.
+	if err := enqueue(104); err != nil {
+		t.Fatalf("after completed: %v", err)
+	}
+	if err := enqueue(105); !errors.Is(err, ErrPreviousUnfinished) {
+		t.Fatalf("104 pending: err=%v, want ErrPreviousUnfinished", err)
+	}
+	setState(104, base.StateArchived)
+	if err := enqueue(106); err != nil {
+		t.Fatalf("after archived: %v", err)
+	}
+	// A task hash that is gone (completed without retention, discarded) is finished.
+	client.Del(ctx, base.TaskKey("default", fmt.Sprintf("%s:%d", sched, 106)))
+	if err := enqueue(107); err != nil {
+		t.Fatalf("after hash deleted: %v", err)
+	}
+
+	if n, _ := client.XLen(ctx, base.StreamKey("default")).Result(); n != 4 {
+		t.Errorf("stream len = %d, want 4 (100, 104, 106, 107)", n)
+	}
+	got, err := r.SkippedTriggers(ctx, []ScheduleMeta{{ID: sched, Queue: "default"}, {ID: "never", Queue: "default"}})
+	if err != nil {
+		t.Fatalf("skipped: %v", err)
+	}
+	if got[sched] != 4 || got["never"] != 0 {
+		t.Errorf("skipped = %v, want %s:4 never:0", got, sched)
 	}
 }

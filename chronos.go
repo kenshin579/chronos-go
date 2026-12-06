@@ -148,6 +148,7 @@ type enqueueOptions struct {
 	uniqueTTL         time.Duration // > 0 enables unique deduplication
 	misfire           MisfirePolicy // used by scheduler registrations only
 	retention         time.Duration // > 0 keeps the completed task for inspection
+	skipIfRunning     bool          // used by scheduler registrations only
 }
 
 // Option customizes a single Enqueue call.
@@ -249,6 +250,26 @@ func WithRetention(d time.Duration) Option {
 // RegisterCron; ignored by a plain Enqueue. Defaults to MisfireSkip.
 func WithMisfirePolicy(p MisfirePolicy) Option {
 	return optionFunc(func(o *enqueueOptions) { o.misfire = p })
+}
+
+// WithSkipIfStillRunning keeps a scheduled job from overlapping itself: a
+// trigger that arrives while the task its previous trigger enqueued is still
+// unfinished is skipped rather than enqueued. "Unfinished" means waiting in the
+// queue, running, or waiting to retry — not only running. A skipped trigger is
+// not replayed later, and it is counted in Inspector's ScheduleInfo.Skipped.
+//
+// Retries of a failed run are kept, but only while they fit before the next
+// trigger: a retry that would start at or after it dead-letters the run instead,
+// so a failing job keeps to its schedule rather than its backoff. The retry
+// count is still capped by WithMaxRetry.
+//
+// A run whose task is stuck unfinished (for example lost from the stream) holds
+// off every later trigger until the task is deleted, for example with
+// Inspector.DeleteTask; the growing Skipped count makes that visible.
+//
+// Only meaningful for RegisterInterval / RegisterCron; ignored by a plain Enqueue.
+func WithSkipIfStillRunning() Option {
+	return optionFunc(func(o *enqueueOptions) { o.skipIfRunning = true })
 }
 
 // Enqueue serializes args and makes the task available for immediate
