@@ -3,8 +3,8 @@
 // the Inspector, the distributed scheduler with leader failover, the retention
 // janitor, the heartbeat, weighted priority queues, completed-task retention,
 // task chains, task groups, workflows (fan-out/fan-in with results), group
-// member chains (fan-out of pipelines), and queue
-// pause/resume. It is not a test — it is meant to be *watched*:
+// member chains (fan-out of pipelines), queue pause/resume, and schedules that
+// skip a trigger while their previous run is unfinished. It is not a test — it is meant to be *watched*:
 // run it and read the output to see tasks being enqueued, processed, retried,
 // dead-lettered, delayed, deduplicated, scheduled across a leader hand-off,
 // auto-cleaned, and kept alive past RecoverMinIdle by the heartbeat.
@@ -153,6 +153,18 @@ type MigOut struct {
 type MigVerify struct{}
 
 func (MigVerify) Kind() string { return "tour:mig-verify" }
+
+// SlowSyncArgs is the overlap demo's periodic job: it takes longer than its
+// 1s period, so without WithSkipIfStillRunning its runs would overlap.
+type SlowSyncArgs struct{}
+
+func (SlowSyncArgs) Kind() string { return "tour:slow-sync" }
+
+// FailingSyncArgs is the overlap demo's periodic job whose every run fails, to
+// show a failed run giving way to the next trigger instead of retrying.
+type FailingSyncArgs struct{}
+
+func (FailingSyncArgs) Kind() string { return "tour:failing-sync" }
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -647,6 +659,88 @@ func main() {
 	shutMig, cancelMig := context.WithTimeout(context.Background(), 3*time.Second)
 	_ = migSrv.Shutdown(shutMig)
 	cancelMig()
+
+	section("17) 겹침 방지 스케줄: 1초 잡이 2.5초 걸려도 한 번에 하나만, 밀린 회차는 건너뜀")
+	// WithSkipIfStillRunning: 앞 회차 태스크가 아직 끝나지 않았으면(큐 대기 · 실행 중 ·
+	// 재시도 대기) 이번 회차를 넣지 않고 건너뛴다. 건너뛴 수는 Inspector 로 보인다.
+	var syncCur, syncPeak atomic.Int32
+	syncStart := time.Now()
+	since := func() string { return fmt.Sprintf("%4.1fs", time.Since(syncStart).Seconds()) }
+	syncMux := chronos.NewMux()
+	chronos.AddHandler(syncMux, func(ctx context.Context, t *chronos.Task[SlowSyncArgs]) error {
+		n := syncCur.Add(1)
+		defer syncCur.Add(-1)
+		for p := syncPeak.Load(); n > p && !syncPeak.CompareAndSwap(p, n); p = syncPeak.Load() {
+		}
+		fmt.Printf("   ▶ [slow-sync] %s 시작 (동시 실행 %d)\n", since(), n)
+		select {
+		case <-time.After(2500 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		fmt.Printf("   ■ [slow-sync] %s 끝\n", since())
+		return nil
+	})
+	chronos.AddHandler(syncMux, func(ctx context.Context, t *chronos.Task[FailingSyncArgs]) error {
+		fmt.Printf("   💥 [failing-sync] %s 실행 실패 (task=%s)\n", since(), t.ID())
+		return errors.New("업스트림 장애")
+	})
+	syncSrv := chronos.NewServer(rdb, chronos.ServerConfig{
+		Queues:          map[string]int{"overlap-demo": 1},
+		Concurrency:     4,
+		ForwardInterval: 100 * time.Millisecond,
+		// 회차 간격(1초)보다 긴 백오프. 옵션을 켠 스케줄은 다음 회차 전까지만
+		// 재시도하므로, 이 백오프로는 재시도 없이 바로 dead-letter 된다.
+		RetryDelayFunc: func(int, error) time.Duration { return 5 * time.Second },
+	})
+	if err := syncSrv.Start(ctx, syncMux); err != nil {
+		fmt.Printf("overlap-demo 서버 start 실패: %v\n", err)
+	}
+	// runSync registers one 1s job with the option, lets it run for d, and
+	// returns its schedule entry as the Inspector reports it.
+	runSync := func(args chronos.TaskArgs, register func(*chronos.Scheduler) error, d time.Duration) chronos.ScheduleInfo {
+		s := chronos.NewScheduler(rdb, chronos.SchedulerConfig{LeaderTTL: time.Second})
+		if err := register(s); err != nil {
+			fmt.Printf("   register 실패: %v\n", err)
+		}
+		if err := s.Start(ctx); err != nil {
+			fmt.Printf("   start 실패: %v\n", err)
+		}
+		time.Sleep(d)
+		shutdownSched(s)
+		st, err := insp.SchedulerStatus(ctx)
+		if err == nil {
+			for _, sc := range st.Schedules {
+				if sc.Kind == args.Kind() {
+					return sc
+				}
+			}
+		}
+		return chronos.ScheduleInfo{}
+	}
+	opts := []chronos.Option{chronos.WithQueue("overlap-demo"), chronos.WithSkipIfStillRunning()}
+
+	fmt.Println("   [1] 1초마다 도는데 한 번에 2.5초 걸리는 잡 — 시작과 끝이 번갈아 찍힌다:")
+	slow := runSync(SlowSyncArgs{}, func(s *chronos.Scheduler) error {
+		return chronos.RegisterInterval(s, time.Second, SlowSyncArgs{}, opts...)
+	}, 7*time.Second)
+	time.Sleep(2600 * time.Millisecond) // 마지막 실행이 끝나기를 기다린다
+	fmt.Printf("   → 동시 실행은 최대 %d, 건너뛴 회차 %d (ScheduleInfo.Skipped)\n", syncPeak.Load(), slow.Skipped)
+
+	fmt.Println("   [2] 매번 실패하는 1초 잡, 백오프 5초 — 재시도로 다음 회차를 막지 않는다:")
+	runSync(FailingSyncArgs{}, func(s *chronos.Scheduler) error {
+		return chronos.RegisterInterval(s, time.Second, FailingSyncArgs{}, opts...)
+	}, 5*time.Second)
+	if qs, err := insp.Queues(ctx); err == nil {
+		for _, q := range qs {
+			if q.Queue == "overlap-demo" {
+				fmt.Printf("   → archived=%d, 재시도 대기=%d: 실패한 회차는 다음 회차 전에 재시도할 수 없어\n", q.Archived, q.Retry)
+				fmt.Println("     바로 dead-letter 되고, 다음 회차가 제때 실행된다")
+			}
+		}
+	}
+	shutSync, cancelSync := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = syncSrv.Shutdown(shutSync)
+	cancelSync()
 
 	fmt.Println("\n───────────────────────────────────────────────")
 	fmt.Println("투어 완료. 위 로그가 chronos-go가 실제로 동작하는 모습입니다.")
