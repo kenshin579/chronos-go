@@ -22,6 +22,7 @@ type SchedulerCollector struct {
 	timeout time.Duration
 
 	lastFired *prometheus.Desc
+	skipped   *prometheus.Desc
 	stale     *prometheus.Desc
 	leader    *prometheus.Desc
 }
@@ -52,6 +53,17 @@ func NewSchedulerCollector(insp *chronos.Inspector) *SchedulerCollector {
 			"Unix time a schedule last fired.",
 			[]string{"id", "kind", "queue"}, nil,
 		),
+		// A counter read from Redis at scrape time, not counted in-process: the
+		// scheduler that skips is whichever instance leads, so only the count in
+		// Redis survives a leader change or a restart. Every replica therefore
+		// exports the same value, as with the leader gauge — aggregate with
+		// max by (id) before increase()/rate(). Labels match last_fired, for the
+		// same reason: id is the schedule's identity.
+		skipped: prometheus.NewDesc(
+			"chronos_schedule_skipped_total",
+			"Triggers a WithSkipIfStillRunning schedule skipped because its previous run had not finished.",
+			[]string{"id", "kind", "queue"}, nil,
+		),
 		// Unlabelled and aggregate on purpose. A per-schedule gauge would be more
 		// precise, but this is the shape deployed alerts already query
 		// (max(chronos_schedule_stale) > 0), and a single number is what an
@@ -80,6 +92,7 @@ func NewSchedulerCollector(insp *chronos.Inspector) *SchedulerCollector {
 // Describe implements prometheus.Collector.
 func (c *SchedulerCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.lastFired
+	ch <- c.skipped
 	ch <- c.stale
 	ch <- c.leader
 }
@@ -108,6 +121,15 @@ func (c *SchedulerCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, s := range st.Schedules {
 		if s.Stale {
 			anyStale = 1
+		}
+		// Registered schedules only: a fire-history-only leftover (Kind "")
+		// has no queue to read a count from. A schedule without the option
+		// exports 0, so increase() works from its first scrape.
+		if s.Kind != "" {
+			ch <- prometheus.MustNewConstMetric(
+				c.skipped, prometheus.CounterValue,
+				float64(s.Skipped), s.ID, s.Kind, s.Queue,
+			)
 		}
 		if s.LastFired.IsZero() {
 			// Never fired: exporting 0 would read as "fired at the epoch" and

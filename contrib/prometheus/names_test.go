@@ -71,6 +71,7 @@ func TestMetricNamesAndLabels(t *testing.T) {
 		// produce a duplicate label set, Gather() errors, and promhttp answers 500
 		// for the entire endpoint.
 		`chronos_schedule_last_fired_timestamp_seconds|id,kind,queue`,
+		`chronos_schedule_skipped_total|id,kind,queue`,
 		`chronos_schedule_stale|`,
 		`chronos_scheduler_leader|leader_id`,
 		`chronos_task_duration_seconds|kind,queue`,
