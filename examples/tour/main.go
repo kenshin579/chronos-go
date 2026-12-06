@@ -4,8 +4,9 @@
 // janitor, the heartbeat, weighted priority queues, completed-task retention,
 // task chains, task groups, workflows (fan-out/fan-in with results), group
 // member chains (fan-out of pipelines), queue pause/resume, schedules that
-// skip a trigger while their previous run is unfinished, and the checks that
-// reject settings a schedule or a task cannot honor. It is not a test — it is meant to be *watched*:
+// skip a trigger while their previous run is unfinished, the checks that
+// reject settings a schedule or a task cannot honor, and a 1s job's trigger
+// timing. It is not a test — it is meant to be *watched*:
 // run it and read the output to see tasks being enqueued, processed, retried,
 // dead-lettered, delayed, deduplicated, scheduled across a leader hand-off,
 // auto-cleaned, and kept alive past RecoverMinIdle by the heartbeat.
@@ -23,6 +24,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -166,6 +169,11 @@ func (SlowSyncArgs) Kind() string { return "tour:slow-sync" }
 type FailingSyncArgs struct{}
 
 func (FailingSyncArgs) Kind() string { return "tour:failing-sync" }
+
+// EverySecondArgs is the tick-timing demo's 1s job.
+type EverySecondArgs struct{}
+
+func (EverySecondArgs) Kind() string { return "tour:every-second" }
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -762,6 +770,49 @@ func main() {
 	show("Enqueue(WithMisfirePolicy)", enqErr)
 	show("RegisterInterval(1분, WithSkipIfStillRunning()) — 겹침 방지는 이 옵션으로",
 		chronos.RegisterInterval(vs, time.Minute, GreetArgs{Name: "v"}, chronos.WithSkipIfStillRunning()))
+
+	section("19) 1초 잡: 리더는 매초 정각 0.1초 뒤에 스케줄을 본다")
+	// 리더의 틱은 시작 시각과 상관없이 늘 정각 + 0.1초다. 정각 바로 앞에 놓이지 않으므로
+	// 틱이 몇 ms 밀려도 1초 잡의 회차가 빠지지 않는다.
+	var everyRuns atomic.Int32
+	var minLag, maxLag atomic.Int64 // milliseconds
+	minLag.Store(1 << 62)
+	everyMux := chronos.NewMux()
+	chronos.AddHandler(everyMux, func(ctx context.Context, t *chronos.Task[EverySecondArgs]) error {
+		id := t.ID() // <schedule ID>:<trigger unix seconds>
+		sec, err := strconv.ParseInt(id[strings.LastIndex(id, ":")+1:], 10, 64)
+		if err != nil {
+			return nil
+		}
+		trigger := time.Unix(sec, 0)
+		lag := time.Since(trigger).Milliseconds()
+		fmt.Printf("   ⏱  트리거 %s → %dms 뒤 실행\n", trigger.Format("15:04:05"), lag)
+		everyRuns.Add(1)
+		for m := minLag.Load(); lag < m && !minLag.CompareAndSwap(m, lag); m = minLag.Load() {
+		}
+		for m := maxLag.Load(); lag > m && !maxLag.CompareAndSwap(m, lag); m = maxLag.Load() {
+		}
+		return nil
+	})
+	everySrv := chronos.NewServer(rdb, chronos.ServerConfig{Queues: map[string]int{"tick-demo": 1}, Concurrency: 2})
+	if err := everySrv.Start(ctx, everyMux); err != nil {
+		fmt.Printf("tick-demo 서버 start 실패: %v\n", err)
+	}
+	everySched := chronos.NewScheduler(rdb, chronos.SchedulerConfig{LeaderTTL: time.Second})
+	if err := chronos.RegisterInterval(everySched, time.Second, EverySecondArgs{}, chronos.WithQueue("tick-demo")); err != nil {
+		fmt.Printf("   register 실패: %v\n", err)
+	}
+	if err := everySched.Start(ctx); err != nil {
+		fmt.Printf("   start 실패: %v\n", err)
+	}
+	time.Sleep(5 * time.Second)
+	shutdownSched(everySched)
+	if n := everyRuns.Load(); n > 0 {
+		fmt.Printf("   → %d회 실행, 트리거 뒤 %d–%dms 사이에 실행됐다\n", n, minLag.Load(), maxLag.Load())
+	}
+	shutEvery, cancelEvery := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = everySrv.Shutdown(shutEvery)
+	cancelEvery()
 
 	fmt.Println("\n───────────────────────────────────────────────")
 	fmt.Println("투어 완료. 위 로그가 chronos-go가 실제로 동작하는 모습입니다.")
