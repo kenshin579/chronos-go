@@ -55,6 +55,7 @@ assertion.
 | `chronos_queue_paused` | gauge | `queue` | `QueueCollector` |
 | `chronos_collector_up` | gauge | — | `QueueCollector` |
 | `chronos_schedule_last_fired_timestamp_seconds` | gauge | `id`, `kind`, `queue` | `SchedulerCollector` |
+| `chronos_schedule_skipped_total` | counter | `id`, `kind`, `queue` | `SchedulerCollector` |
 | `chronos_schedule_stale` | gauge | — | `SchedulerCollector` |
 | `chronos_scheduler_leader` | gauge | `leader_id` | `SchedulerCollector` |
 
@@ -123,6 +124,23 @@ read as "fired at the epoch" and make `time() - metric` enormous, so they are
 skipped instead. Distinguishing "registered but never fired" from "not
 registered" needs the core's schedule registry to expose it; that is a core
 limitation, not one this module can fix.
+
+### `chronos_schedule_skipped_total`
+
+How many triggers a `WithSkipIfStillRunning` schedule skipped because its
+previous run had not finished. A climbing count means the job now takes longer
+than its period, or that a run is stuck unfinished and holding the schedule
+off. Schedules without the option export `0`.
+
+The count lives in Redis, not in the scheduler process, so it survives a leader
+change. That also means **every replica exports the same value**; take `max`
+per schedule before `increase()`:
+
+```promql
+max by (id, kind) (increase(chronos_schedule_skipped_total[15m])) > 10
+```
+
+Requires chronos-go v1.3.0 or later.
 
 ### `chronos_scheduler_leader`
 

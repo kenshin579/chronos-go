@@ -192,3 +192,79 @@ func TestSchedulerCollector_SilentOnError(t *testing.T) {
 		t.Errorf("got %d series on error, want 0", n)
 	}
 }
+
+type skipArgs struct{}
+
+func (skipArgs) Kind() string { return "scheduler:skip" }
+
+// A schedule with WithSkipIfStillRunning whose run never finishes (no server
+// consumes it here) skips every later trigger; the count is exported as a
+// counter per schedule. A schedule without the option exports 0.
+func TestSchedulerCollector_ExportsSkippedTriggers(t *testing.T) {
+	c := testRedis(t)
+	ctx := context.Background()
+
+	sched := chronos.NewScheduler(c, chronos.SchedulerConfig{})
+	if err := chronos.RegisterInterval(sched, time.Second, skipArgs{}, chronos.WithSkipIfStillRunning()); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := chronos.RegisterInterval(sched, time.Hour, schedArgs{}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := sched.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer sched.Shutdown(context.Background()) //nolint:errcheck // test cleanup
+
+	insp := chronos.NewInspector(c)
+	var skipID, plainID string
+	deadline := time.After(20 * time.Second)
+	for skipID == "" {
+		if st, err := insp.SchedulerStatus(ctx); err == nil && st != nil {
+			for _, s := range st.Schedules {
+				switch {
+				case s.Kind == skipArgs{}.Kind() && s.Skipped >= 2:
+					skipID = s.ID
+				case s.Kind == schedArgs{}.Kind():
+					plainID = s.ID
+				}
+			}
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the schedule never skipped twice within 20s")
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	reg := prometheus.NewRegistry()
+	if err := reg.Register(NewSchedulerCollector(insp)); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		if mf.GetName() != "chronos_schedule_skipped_total" {
+			continue
+		}
+		if mf.GetType() != dto.MetricType_COUNTER {
+			t.Errorf("type = %v, want counter", mf.GetType())
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "id" {
+					got[lp.GetValue()] = m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	if got[skipID] < 2 {
+		t.Errorf("skipped for %s = %v, want >= 2", skipID, got[skipID])
+	}
+	if v, ok := got[plainID]; !ok || v != 0 {
+		t.Errorf("skipped for %s = %v (present %v), want 0", plainID, v, ok)
+	}
+}
