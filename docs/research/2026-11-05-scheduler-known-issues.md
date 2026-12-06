@@ -26,6 +26,9 @@
 > S3·S6 은 등록 시점 거절로 해결했다. 스케줄 등록은 `WithTaskID`·`WithUnique`·`WithProcessIn/At` 과 1초 미만이거나
 > 초 단위가 아닌 interval(`RegisterCron` 의 `@every` 포함)을 에러로 돌려주고, `Enqueue`·체인·그룹은 스케줄 전용
 > `WithMisfirePolicy`·`WithSkipIfStillRunning` 을 거절한다. 사용자가 한 명뿐이라 경고 단계 없이 minor 에서 바꿨다.
+> S2·S5 는 개선안 A+B 로 해결했다. 리더 틱을 정각 + 0.1초에 맞추고, `MisfireSkip` 이 갭에서도 1초 안의 최신
+> 트리거는 내게 했다. 갭 테스트를 다시 쓰면서 S5 의 이름 문제도 없어졌다. 실측으로 확인한 원인은 리더 갱신 타이머(2.5초)와
+> 틱 타이머(1초)가 같은 순간에 만들어져 5초마다 겹치는 것이었다. 틱이 정각에 붙은 프로세스는 58초 중 20회차를 빠뜨렸다.
 
 이미 README "Known limitations" 에 적힌 한계(리더가 dedup TTL 보다 오래 멈췄다 깨어나면 같은 트리거를 한 번 더 낼 수
 있음)는 [6. 참고](#6-참고-이미-문서화된-한계)에 따로 둔다.

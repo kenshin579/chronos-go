@@ -306,6 +306,10 @@ defer sched.Shutdown(ctx)
 
 Missed triggers (after a leader-election gap) are handled by a per-job
 `WithMisfirePolicy` — `MisfireSkip` (default) or `MisfireFireOnce`.
+`MisfireSkip` drops only the triggers that were really missed: if the latest
+one is less than a second late it still fires. The leader checks schedules
+0.1s after each second, so a check delayed by a few ms never costs a 1s job a
+run.
 
 Registration rejects what a schedule cannot honor instead of dropping it:
 an interval under 1s or not in whole seconds (`1500ms`; an `@every` cron spec

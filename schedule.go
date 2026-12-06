@@ -8,6 +8,9 @@ type MisfirePolicy int
 
 const (
 	// MisfireSkip (default) discards missed triggers and resumes on schedule.
+	// When several triggers elapsed at once, the latest still fires if it is
+	// less than a second late: it is the current trigger, seen on time, and
+	// only the ones before it were missed.
 	MisfireSkip MisfirePolicy = iota
 	// MisfireFireOnce fires exactly one catch-up trigger if any were missed.
 	MisfireFireOnce
@@ -25,8 +28,9 @@ type cronSchedule interface {
 //
 //   - Nothing due (next trigger after now): no fire, lastFired unchanged.
 //   - Exactly one trigger due (normal tick): fire it.
-//   - Multiple triggers elapsed (a gap): Skip fires none and fast-forwards to the
-//     latest elapsed trigger; FireOnce fires once (for the latest) then resumes.
+//   - Multiple triggers elapsed (a gap): FireOnce fires once (for the latest).
+//     Skip fires the latest only if it is less than onTimeWindow late, and
+//     otherwise none. Either way lastFired fast-forwards to the latest.
 //
 // It never returns more than one trigger — chronos does not replay every missed
 // tick (that risks a flood); MisfireRunAll is intentionally unsupported.
@@ -56,7 +60,16 @@ func computeFires(s cronSchedule, lastFired, now time.Time, policy MisfirePolicy
 		return []time.Time{next}, next // normal single tick
 	case policy == MisfireFireOnce:
 		return []time.Time{latest}, latest // one catch-up
-	default: // MisfireSkip
+	case now.Sub(latest) < onTimeWindow:
+		return []time.Time{latest}, latest // Skip: drop the missed, keep the current
+	default: // MisfireSkip, latest is stale too
 		return nil, latest // discard missed, fast-forward
 	}
 }
+
+// onTimeWindow is how late a trigger may be seen and still count as on time.
+// The leader looks once a second, so a trigger seen within a second of its
+// time is the current one rather than a missed one. Without it, a tick delayed
+// a few ms past a second boundary saw two triggers elapsed and MisfireSkip
+// dropped both, including the one that was due right then.
+const onTimeWindow = time.Second
