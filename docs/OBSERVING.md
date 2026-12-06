@@ -134,6 +134,17 @@ redis-cli -n 15 KEYS 'chronos:{default}:pdedup:*'  # 트리거별 결정적 dedu
 리더가 graceful shutdown하면 `chronos:leader`가 사라지고 `chronos:leader:resign`
 채널로 통지되어, 다른 인스턴스가 즉시 재선출된다.
 
+겹침 방지 스케줄(`WithSkipIfStillRunning`, 투어 17번)은 스케줄마다 마지막으로 넣은 태스크와
+건너뛴 회차 수를 큐 키 아래에 남긴다:
+
+```bash
+redis-cli -n 15 --scan --pattern 'chronos:{overlap-demo}:sched-run:*'  # 겹침 방지 스케줄의 실행 기록
+redis-cli -n 15 HGETALL '<위에서 나온 키>'  # task = 마지막으로 넣은 태스크, skipped = 건너뛴 회차 수
+```
+
+앞 회차 태스크가 끝나지 않은 채 멈추면 그 스케줄은 매 회차를 건너뛰고 `skipped` 만 늘어난다.
+`chronos task rm <queue> <task-id>` 로 그 태스크를 지우면 다음 회차부터 다시 돈다.
+
 ## 2d. Retention / janitor (archived 자동 정리)
 
 dead-letter(archived) 태스크는 `ServerConfig.ArchivedRetention`(기본 7일) 경과 후,
