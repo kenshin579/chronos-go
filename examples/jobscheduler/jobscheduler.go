@@ -112,6 +112,16 @@ func (a *adapter) checkDup(taskName string) error {
 	return nil
 }
 
+// jobOptions mirrors operator-review's periodic job guard: no retries, and a
+// run is skipped while the job's previous run is still unfinished.
+func (a *adapter) jobOptions(taskName string) []chronos.Option {
+	return []chronos.Option{
+		chronos.WithQueue(a.queueFor(taskName)),
+		chronos.WithMaxRetry(0),
+		chronos.WithSkipIfStillRunning(),
+	}
+}
+
 func (a *adapter) RegisterScheduledJob(taskName string, interval time.Duration, fn SchedulerJobFunc) (string, error) {
 	if interval < time.Second {
 		return "", errors.New("jobscheduler: interval must be >= 1s")
@@ -122,8 +132,7 @@ func (a *adapter) RegisterScheduledJob(taskName string, interval time.Duration, 
 		return "", err
 	}
 	a.schedulerJob[taskName] = fn
-	if err := chronos.RegisterInterval(a.scheduler, interval, rawTask{Name: taskName},
-		chronos.WithQueue(a.queueFor(taskName)), chronos.WithMaxRetry(0)); err != nil {
+	if err := chronos.RegisterInterval(a.scheduler, interval, rawTask{Name: taskName}, a.jobOptions(taskName)...); err != nil {
 		return "", err
 	}
 	return taskName, nil
@@ -135,8 +144,7 @@ func (a *adapter) RegisterCronJob(taskName, cronSpec string, fn SchedulerJobFunc
 	if err := a.checkDup(taskName); err != nil {
 		return "", err
 	}
-	if err := chronos.RegisterCron(a.scheduler, cronSpec, rawTask{Name: taskName},
-		chronos.WithQueue(a.queueFor(taskName)), chronos.WithMaxRetry(0)); err != nil {
+	if err := chronos.RegisterCron(a.scheduler, cronSpec, rawTask{Name: taskName}, a.jobOptions(taskName)...); err != nil {
 		return "", err
 	}
 	a.schedulerJob[taskName] = fn

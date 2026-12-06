@@ -187,6 +187,9 @@ type ScheduleInfo struct {
 	LastFired time.Time // zero if the schedule never fired
 	LastSeen  time.Time // zero for fire-history-only entries
 	Stale     bool      // registry entry not refreshed within staleAfter
+	// Skipped counts the triggers skipped because the previous run had not
+	// finished (WithSkipIfStillRunning). Always 0 for a schedule without it.
+	Skipped int64
 }
 
 // staleAfter marks a registry entry stale when no scheduler has refreshed it
@@ -209,6 +212,10 @@ func (i *Inspector) SchedulerStatus(ctx context.Context) (*SchedulerStatus, erro
 	if err != nil {
 		return nil, err
 	}
+	skipped, err := i.rdb.SkippedTriggers(ctx, registry)
+	if err != nil {
+		return nil, err
+	}
 	firedAt := make(map[string]int64, len(fired))
 	for _, f := range fired {
 		firedAt[f.ID] = f.LastFired
@@ -222,6 +229,7 @@ func (i *Inspector) SchedulerStatus(ctx context.Context) (*SchedulerStatus, erro
 			ID: m.ID, Kind: m.Kind, Queue: m.Queue, Spec: m.Spec,
 			LastSeen: time.Unix(m.LastSeen, 0),
 			Stale:    time.Since(time.Unix(m.LastSeen, 0)) > staleAfter,
+			Skipped:  skipped[m.ID],
 		}
 		if ts, ok := firedAt[m.ID]; ok {
 			info.LastFired = time.Unix(ts, 0)

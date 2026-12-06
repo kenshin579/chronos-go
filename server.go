@@ -535,10 +535,22 @@ func (s *Server) process(ctx context.Context, qname, streamID string, msg *base.
 		return
 	}
 
-	msg.Retried++
+	retried := msg.Retried + 1
+	retryAt := time.Now().Add(s.cfg.RetryDelayFunc(retried, err))
+	// A run of a WithSkipIfStillRunning schedule retries only before its next
+	// trigger. Past it, waiting in retry would skip that trigger, so dead-letter
+	// now and let the trigger run instead.
+	if msg.RetryUntil > 0 && !retryAt.Before(time.Unix(msg.RetryUntil, 0)) {
+		s.logger.Debug("chronos: retry would pass the schedule's next trigger; dead-lettering",
+			"kind", msg.Kind, "id", msg.ID, "retry_at", retryAt)
+		s.deadLetter(opCtx, qname, streamID, msg, err)
+		s.observe(msg, OutcomeDeadLetter, dur)
+		return
+	}
+
+	msg.Retried = retried
 	msg.LastErr = err.Error()
 	msg.CompletedAt = 0 // a re-run task that fails must not show a stale completion time
-	retryAt := time.Now().Add(s.cfg.RetryDelayFunc(msg.Retried, err))
 	if rerr := s.rdb.Retry(opCtx, qname, streamID, msg, retryAt); rerr != nil {
 		s.logger.Error("chronos: retry scheduling failed", "id", msg.ID, "error", rerr)
 	}

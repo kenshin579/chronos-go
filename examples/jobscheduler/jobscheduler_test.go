@@ -75,6 +75,43 @@ func TestCompat_ScheduledJobRunsPeriodically(t *testing.T) {
 	}
 }
 
+// operator-review's guard skips a periodic job's run while its previous run is
+// still going; the adapter must keep that "one at a time" guarantee.
+func TestCompat_ScheduledJobDoesNotOverlap(t *testing.T) {
+	js := New(newRedis(t), []string{"q0"})
+	var cur, peak, runs atomic.Int32
+	if _, err := js.RegisterScheduledJob("slow", time.Second, func(ctx context.Context) error {
+		n := cur.Add(1)
+		defer cur.Add(-1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		runs.Add(1)
+		select {
+		case <-time.After(2500 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := js.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer js.Shutdown()
+
+	time.Sleep(6 * time.Second)
+	if p := peak.Load(); p != 1 {
+		t.Errorf("peak concurrent runs = %d, want 1", p)
+	}
+	if n := runs.Load(); n < 2 {
+		t.Errorf("runs = %d, want >= 2", n)
+	}
+}
+
 func TestCompat_EnqueueUniqueDedup(t *testing.T) {
 	js := New(newRedis(t), []string{"q0"})
 	var runs atomic.Int32

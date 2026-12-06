@@ -43,6 +43,9 @@ type scheduleEntry struct {
 	misfire   MisfirePolicy
 	retention time.Duration
 	schedule  cronSchedule
+	// skipIfRunning skips a trigger while the previous trigger's task is
+	// unfinished (WithSkipIfStillRunning).
+	skipIfRunning bool
 }
 
 // Scheduler registers periodic jobs and, on whichever instance is elected
@@ -102,7 +105,7 @@ func (s *Scheduler) register(spec string, sched cronSchedule, kind string, paylo
 	s.entries = append(s.entries, &scheduleEntry{
 		id: id, kind: kind, spec: spec, payload: payload, queue: o.queue,
 		maxRetry: o.maxRetry, noArch: o.noArchive, misfire: o.misfire,
-		retention: o.retention, schedule: sched,
+		retention: o.retention, schedule: sched, skipIfRunning: o.skipIfRunning,
 	})
 }
 
@@ -292,6 +295,14 @@ func (s *Scheduler) fireDue(ctx context.Context) {
 			if err == nil || errors.Is(err, rdb.ErrDuplicateTask) {
 				continue
 			}
+			// Skipped on purpose (WithSkipIfStillRunning): handled like a
+			// duplicate, so lastFired advances past it. Debug, because a long
+			// run of a short-period job skips on every tick.
+			if errors.Is(err, rdb.ErrPreviousUnfinished) {
+				s.logger.Debug("chronos: trigger skipped; previous run unfinished",
+					"schedule", e.id, "trigger", trigger)
+				continue
+			}
 			failed = true
 			if ctx.Err() == nil {
 				s.logger.Error("chronos: schedule enqueue failed", "schedule", e.id, "error", err)
@@ -333,7 +344,14 @@ func (s *Scheduler) enqueueTrigger(ctx context.Context, e *scheduleEntry, trigge
 		Retention: int64(e.retention / time.Second),
 	}
 	// Dedup key lives well beyond a leader-handover window but not forever.
-	return s.rdb.EnqueuePeriodic(ctx, msg, triggerID, 10*s.cfg.LeaderTTL)
+	dedupTTL := 10 * s.cfg.LeaderTTL
+	if !e.skipIfRunning {
+		return s.rdb.EnqueuePeriodic(ctx, msg, triggerID, dedupTTL)
+	}
+	// A retry must start before the next trigger: past it, the run is
+	// dead-lettered so it cannot hold that trigger off (see server retry).
+	msg.RetryUntil = e.schedule.Next(trigger).Unix()
+	return s.rdb.EnqueuePeriodicExclusive(ctx, msg, triggerID, e.id, dedupTTL)
 }
 
 // Shutdown stops the scheduler; if this instance is the leader it resigns so a

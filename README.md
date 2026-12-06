@@ -307,6 +307,23 @@ defer sched.Shutdown(ctx)
 Missed triggers (after a leader-election gap) are handled by a per-job
 `WithMisfirePolicy` — `MisfireSkip` (default) or `MisfireFireOnce`.
 
+By default a job that runs longer than its period overlaps its next run. Pass
+`WithSkipIfStillRunning()` to run it one at a time instead:
+
+```go
+// a 1-minute sync that sometimes takes longer than a minute
+chronos.RegisterInterval(sched, time.Minute, SyncArgs{}, chronos.WithSkipIfStillRunning())
+```
+
+- A trigger is skipped while the previous run's task is unfinished: waiting
+  in the queue, running, or waiting to retry. Skipped triggers are not replayed
+  later. The Inspector counts them in `ScheduleInfo.Skipped`.
+- A failed run retries only while the retry starts before the next trigger;
+  otherwise it is dead-lettered, so a failing job keeps to its schedule rather
+  than its backoff.
+- A task stuck unfinished holds off the job until you delete it
+  (`Inspector.DeleteTask`); a growing `Skipped` count is the sign.
+
 Registered schedules are published to a registry, so the Inspector, CLI and
 web console can list them (with last-fired and liveness) even before they
 first fire; entries no scheduler has refreshed for a minute show as stale. A

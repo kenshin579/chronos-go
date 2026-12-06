@@ -14,6 +14,7 @@ package chronos
 //  [x] scheduleCmd + forwardCmd(scheduled)                  → TestCluster_DelayedTask
 //  [x] uniqueEnqueueCmd / uniqueScheduleCmd                 → TestCluster_UniqueDedup
 //  [x] periodicCmd + leader acquire/renew/resign + pub/sub  → TestCluster_SchedulerLeaderFailover
+//  [x] periodicCmd exclusive (WithSkipIfStillRunning) + skip counter on two slots → TestCluster_ScheduleSkipIfStillRunning
 //  [x] recover(XAUTOCLAIM)                                  → TestCluster_RecoverAbandonedTask
 //  [x] heartbeat(XCLAIM JUSTID)                             → TestCluster_HeartbeatLongTask
 //  [x] renewUniqueCmd (heartbeat, keys on two slots)        → TestCluster_HeartbeatRenewsUniqueAcrossSlots
@@ -284,6 +285,82 @@ func TestCluster_SchedulerLeaderFailover(t *testing.T) {
 		if n > 1 {
 			t.Errorf("trigger %s ran %d times, want 1 (dedup)", id, n)
 		}
+	}
+}
+
+// The exclusive enqueue script reads the previous run's task hash through a
+// key it builds from the queue's task key prefix, and the Inspector pipelines
+// the per-schedule skip counters. Two schedules on queues in different slots
+// exercise both on a real cluster.
+func TestCluster_ScheduleSkipIfStillRunning(t *testing.T) {
+	client := testutil.NewClusterRedis(t)
+	ctx := context.Background()
+	queues := []string{"alpha", "bravo"} // different slots (see TestCluster_TwoQueuesDifferentSlots)
+
+	// Concurrent runs per schedule (keyed by clArgs.N), and the peak of each.
+	var (
+		mu   sync.Mutex
+		cur  = map[int]int{}
+		peak = map[int]int{}
+		runs atomic.Int32
+	)
+	mux := NewMux()
+	AddHandler(mux, func(ctx context.Context, task *Task[clArgs]) error {
+		n := task.Args.N
+		mu.Lock()
+		cur[n]++
+		peak[n] = max(peak[n], cur[n])
+		mu.Unlock()
+		defer func() { mu.Lock(); cur[n]--; mu.Unlock() }()
+		runs.Add(1)
+		select {
+		case <-time.After(2500 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		return nil
+	})
+	cfg := clusterServerConfig(queues[0])
+	cfg.Queues = map[string]int{queues[0]: 1, queues[1]: 1}
+	srv := NewServer(client, cfg)
+	if err := srv.Start(ctx, mux); err != nil {
+		t.Fatalf("server start: %v", err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	s := NewScheduler(client, SchedulerConfig{LeaderTTL: time.Second})
+	for i, q := range queues {
+		// Distinct payloads keep the two schedule IDs apart.
+		if err := RegisterInterval(s, time.Second, clArgs{N: i}, WithQueue(q), WithSkipIfStillRunning()); err != nil {
+			t.Fatalf("register %s: %v", q, err)
+		}
+	}
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("scheduler start: %v", err)
+	}
+	defer s.Shutdown(context.Background())
+
+	insp := NewInspector(client)
+	waitFor(t, 20*time.Second, "both schedules to skip", func() bool {
+		st, err := insp.SchedulerStatus(ctx)
+		if err != nil || len(st.Schedules) != 2 {
+			return false
+		}
+		for _, sc := range st.Schedules {
+			if sc.Skipped < 1 {
+				return false
+			}
+		}
+		return true
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	for n, p := range peak {
+		if p != 1 {
+			t.Errorf("schedule %d: peak concurrent runs = %d, want 1", n, p)
+		}
+	}
+	if r := runs.Load(); r < 2 {
+		t.Errorf("runs = %d, want >= 2", r)
 	}
 }
 
