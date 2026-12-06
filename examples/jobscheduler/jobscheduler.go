@@ -131,10 +131,10 @@ func (a *adapter) RegisterScheduledJob(taskName string, interval time.Duration, 
 	if err := a.checkDup(taskName); err != nil {
 		return "", err
 	}
-	a.schedulerJob[taskName] = fn
 	if err := chronos.RegisterInterval(a.scheduler, interval, rawTask{Name: taskName}, a.jobOptions(taskName)...); err != nil {
 		return "", err
 	}
+	a.schedulerJob[taskName] = fn
 	return taskName, nil
 }
 

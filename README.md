@@ -183,8 +183,8 @@ info, err := chronos.NewChain().
 ```
 
 - Per-link options: queue, retries, retention, delay (`WithProcessIn` on a link
-  delays it relative to its predecessor's completion). `WithTaskID` and
-  `WithUnique` are rejected inside chains.
+  delays it relative to its predecessor's completion). `WithTaskID`,
+  `WithUnique` and the schedule-only options are rejected inside chains.
 - **Failure stops the chain.** When a link exhausts its retries and is
   dead-lettered, its successors wait inside the dead-letter (`ChainPending` in
   the Inspector shows how many). Re-run it (`chronos task run ...`) after fixing
@@ -294,7 +294,7 @@ the elected leader enqueues, so a job fires **once** cluster-wide.
 ```go
 sched := chronos.NewScheduler(rdb, chronos.SchedulerConfig{})
 
-// every 30s (interval must be >= 1s)
+// every 30s (interval must be >= 1s and whole seconds)
 chronos.RegisterInterval(sched, 30*time.Second, HealthCheckArgs{})
 
 // standard 5-field cron
@@ -306,6 +306,13 @@ defer sched.Shutdown(ctx)
 
 Missed triggers (after a leader-election gap) are handled by a per-job
 `WithMisfirePolicy` — `MisfireSkip` (default) or `MisfireFireOnce`.
+
+Registration rejects what a schedule cannot honor instead of dropping it:
+an interval under 1s or not in whole seconds (`1500ms`; an `@every` cron spec
+follows the same rule), and `WithTaskID`, `WithUnique`, `WithProcessIn` or
+`WithProcessAt` (a schedule owns its task IDs and enqueues each trigger at its
+trigger time). The reverse holds too: `Enqueue`, chains and groups reject the
+schedule-only `WithMisfirePolicy` and `WithSkipIfStillRunning`.
 
 By default a job that runs longer than its period overlaps its next run. Pass
 `WithSkipIfStillRunning()` to run it one at a time instead:
