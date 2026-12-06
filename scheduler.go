@@ -117,13 +117,14 @@ func (s *Scheduler) register(spec string, sched cronSchedule, kind string, paylo
 
 // validateInterval checks an interval schedule's period: at least 1s, since a
 // sub-second schedule cannot survive leader failover, and whole seconds, since
-// triggers are tracked in unix seconds (1500ms would run every 1s).
+// triggers are tracked in unix seconds (1500ms would run every 1s). The error
+// has no "chronos:" prefix; callers add one with their context.
 func validateInterval(d time.Duration) error {
 	if d < time.Second {
-		return errors.New("chronos: interval must be >= 1s (sub-second schedules cannot survive leader failover)")
+		return errors.New("interval must be >= 1s (sub-second schedules cannot survive leader failover)")
 	}
 	if d%time.Second != 0 {
-		return fmt.Errorf("chronos: interval must be a whole number of seconds, got %v (triggers are tracked in whole seconds)", d)
+		return fmt.Errorf("interval must be a whole number of seconds, got %v (triggers are tracked in whole seconds)", d)
 	}
 	return nil
 }
@@ -159,7 +160,7 @@ func everyInterval(spec string) (time.Duration, bool) {
 // safe with the running tick loop).
 func RegisterInterval[T TaskArgs](s *Scheduler, interval time.Duration, args T, opts ...Option) error {
 	if err := validateInterval(interval); err != nil {
-		return err
+		return fmt.Errorf("chronos: %w", err)
 	}
 	payload, err := encodeArgs(args)
 	if err != nil {
@@ -179,7 +180,7 @@ func RegisterCron[T TaskArgs](s *Scheduler, spec string, args T, opts ...Option)
 	}
 	if d, ok := everyInterval(spec); ok {
 		if err := validateInterval(d); err != nil {
-			return fmt.Errorf("chronos: cron spec %q: %w", spec, err)
+			return fmt.Errorf("chronos: invalid cron spec %q: %w", spec, err)
 		}
 	}
 	// robfig/cron defaults SpecSchedule.Location to time.Local for a spec without a
