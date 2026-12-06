@@ -260,6 +260,24 @@ func (s *Scheduler) pruneRegistry(ctx context.Context) {
 	}
 }
 
+// tickOffset places the leader's tick this long after each whole second.
+// Triggers fall on whole seconds, so a tick just after one has about 0.9s of
+// slack before a delayed tick would cross two boundaries at once — a gap that
+// MisfireSkip resolves by dropping triggers. An unaligned ticker's phase was
+// set by the moment Start ran; landing just before a second, a few ms of delay
+// (the renewal work below shares the loop) dropped two 1s triggers in a row.
+// The offset also keeps the tick clear of small clock skew between instances.
+const tickOffset = 100 * time.Millisecond
+
+// nextTick returns the first whole second + tickOffset strictly after now.
+func nextTick(now time.Time) time.Time {
+	t := now.Truncate(time.Second).Add(tickOffset)
+	if !t.After(now) {
+		t = t.Add(time.Second)
+	}
+	return t
+}
+
 // run drives leadership renewal and, while leader, the tick loop.
 func (s *Scheduler) run(ctx context.Context) {
 	defer s.wg.Done()
@@ -272,7 +290,9 @@ func (s *Scheduler) run(ctx context.Context) {
 	}
 	renew := time.NewTicker(renewEvery)
 	defer renew.Stop()
-	tick := time.NewTicker(time.Second)
+	// A timer re-armed each round, not a ticker: it keeps the tick at
+	// tickOffset past the second whatever moment this loop started at.
+	tick := time.NewTimer(time.Until(nextTick(time.Now())))
 	defer tick.Stop()
 
 	sub := s.rdb.SubscribeResign(ctx)
@@ -303,6 +323,7 @@ func (s *Scheduler) run(ctx context.Context) {
 			if s.isLeader.Load() {
 				s.fireDue(ctx)
 			}
+			tick.Reset(time.Until(nextTick(time.Now())))
 		}
 	}
 }

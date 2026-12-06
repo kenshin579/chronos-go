@@ -35,15 +35,64 @@ func TestComputeFires_NotDue_NoFire(t *testing.T) {
 	}
 }
 
-func TestComputeFires_Gap_Skip_FiresLatestOnly(t *testing.T) {
-	// last=100, now=105 → triggers 101,102,103,104,105 missed. Skip fires none of
-	// the missed ones and fast-forwards lastFired to the latest trigger (105).
+// every is a schedule whose triggers fall on multiples of d.
+type every time.Duration
+
+func (e every) Next(t time.Time) time.Time {
+	d := time.Duration(e)
+	return t.Truncate(d).Add(d)
+}
+
+func TestComputeFires_Gap_Skip_FiresLatestWhenOnTime(t *testing.T) {
+	// last=100, now=105 → 101..105 elapsed. 101..104 are missed and dropped, but
+	// 105 is due right now, so it is on time and fires.
 	fires, newLast := computeFires(everySecond{}, time.Unix(100, 0), time.Unix(105, 0), MisfireSkip)
-	if len(fires) != 0 {
-		t.Errorf("Skip should not fire missed triggers, got %v", fires)
+	if len(fires) != 1 || !fires[0].Equal(time.Unix(105, 0)) {
+		t.Errorf("fires = %v, want [105] (the latest trigger is on time)", fires)
 	}
 	if !newLast.Equal(time.Unix(105, 0)) {
-		t.Errorf("newLast = %v, want 105 (fast-forwarded)", newLast)
+		t.Errorf("newLast = %v, want 105", newLast)
+	}
+}
+
+func TestComputeFires_Gap_Skip_FiresNoneWhenLatestIsLate(t *testing.T) {
+	// A 10s schedule down from 100 to 121: 110 and 120 elapsed, and the latest
+	// (120) is already a full second late, so Skip drops it too.
+	fires, newLast := computeFires(every(10*time.Second), time.Unix(100, 0), time.Unix(121, 0), MisfireSkip)
+	if len(fires) != 0 {
+		t.Errorf("fires = %v, want none (latest trigger is 1s late)", fires)
+	}
+	if !newLast.Equal(time.Unix(120, 0)) {
+		t.Errorf("newLast = %v, want 120 (fast-forwarded)", newLast)
+	}
+	// Just under a second late still counts as on time.
+	fires, _ = computeFires(every(10*time.Second), time.Unix(100, 0), time.Unix(120, 999_000_000), MisfireSkip)
+	if len(fires) != 1 || !fires[0].Equal(time.Unix(120, 0)) {
+		t.Errorf("fires at 120.999 = %v, want [120]", fires)
+	}
+}
+
+// S2 in docs/research/2026-11-05-scheduler-known-issues.md: a tick sitting
+// just before the second, delivered 2ms late, crosses two boundaries at once.
+// Skip used to drop both triggers; now only the one in between is missed.
+func TestComputeFires_TickDelayedPastTwoBoundaries(t *testing.T) {
+	at := func(ms int64) time.Time { return time.UnixMilli(ms) }
+	last := time.Unix(99, 0)
+	ticks := []struct {
+		now  time.Time
+		want []time.Time
+	}{
+		{at(100_999), []time.Time{time.Unix(100, 0)}},
+		{at(102_001), []time.Time{time.Unix(102, 0)}}, // 101 missed, 102 on time
+		{at(102_999), nil},
+		{at(103_999), []time.Time{time.Unix(103, 0)}},
+	}
+	for _, tk := range ticks {
+		fires, newLast := computeFires(everySecond{}, last, tk.now, MisfireSkip)
+		if len(fires) != len(tk.want) || (len(fires) == 1 && !fires[0].Equal(tk.want[0])) {
+			t.Errorf("tick at %v: fires = %v, want %v", tk.now.UnixMilli(), fires, tk.want)
+		}
+		last = newLast
 	}
 }
 

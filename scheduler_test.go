@@ -2,6 +2,8 @@ package chronos
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -173,5 +175,67 @@ func TestRegisterCron_DefaultLocationUnchanged(t *testing.T) {
 	ss := s.entries[0].schedule.(*cron.SpecSchedule)
 	if ss.Location != time.Local {
 		t.Errorf("default Location = %v, want time.Local", ss.Location)
+	}
+}
+
+func TestNextTick_IsTickOffsetPastTheSecond(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	for _, tc := range []struct{ now, want time.Duration }{
+		{0, tickOffset},
+		{50 * time.Millisecond, tickOffset},
+		{tickOffset, time.Second + tickOffset},
+		{999 * time.Millisecond, time.Second + tickOffset},
+	} {
+		if got := nextTick(base.Add(tc.now)); !got.Equal(base.Add(tc.want)) {
+			t.Errorf("nextTick(+%v) = +%v, want +%v", tc.now, got.Sub(base), tc.want)
+		}
+	}
+}
+
+// The leader ticks tickOffset after each second whatever moment it started at,
+// so a trigger is enqueued about tickOffset after its second, never just
+// before the next one.
+func TestScheduler_TicksJustAfterTheSecond(t *testing.T) {
+	client := testutil.NewRedis(t)
+	var mu sync.Mutex
+	var lags []time.Duration
+	mux := NewMux()
+	AddHandler(mux, func(_ context.Context, task *Task[tickArgs]) error {
+		id := task.ID()
+		sec, err := strconv.ParseInt(id[strings.LastIndex(id, ":")+1:], 10, 64)
+		if err != nil {
+			t.Errorf("trigger ID %q: %v", id, err)
+			return nil
+		}
+		mu.Lock()
+		lags = append(lags, time.Since(time.Unix(sec, 0)))
+		mu.Unlock()
+		return nil
+	})
+	srv := NewServer(client, ServerConfig{Queues: map[string]int{"default": 1}, Concurrency: 4})
+	if err := srv.Start(t.Context(), mux); err != nil {
+		t.Fatalf("server start: %v", err)
+	}
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+
+	s := NewScheduler(client, SchedulerConfig{})
+	if err := RegisterInterval(s, time.Second, tickArgs{}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	// Start right after a second, where an unaligned 1s ticker would tick
+	// tens of milliseconds past each trigger.
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second + 20*time.Millisecond)))
+	if err := s.Start(t.Context()); err != nil {
+		t.Fatalf("scheduler start: %v", err)
+	}
+	t.Cleanup(func() { s.Shutdown(context.Background()) })
+
+	waitFor(t, 6*time.Second, "three runs", func() bool { mu.Lock(); defer mu.Unlock(); return len(lags) >= 3 })
+	mu.Lock()
+	defer mu.Unlock()
+	for _, lag := range lags {
+		if lag < tickOffset-10*time.Millisecond || lag >= time.Second {
+			t.Errorf("run started %v after its trigger, want about %v", lag, tickOffset)
+		}
 	}
 }
