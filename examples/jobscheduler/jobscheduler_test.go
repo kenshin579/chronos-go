@@ -163,6 +163,20 @@ func TestCompat_RegisterScheduledJob_RejectsSubSecond(t *testing.T) {
 	}
 }
 
+// operator-review rejects an interval that is not whole seconds (a 1100ms job
+// had been running every 1s). The core now does too, and a rejected
+// registration must leave the task name free for a corrected one.
+func TestCompat_RegisterScheduledJob_RejectsFractionalSeconds(t *testing.T) {
+	js := New(newRedis(t), []string{"q0"})
+	noop := func(context.Context) error { return nil }
+	if _, err := js.RegisterScheduledJob("tick", 1100*time.Millisecond, noop); err == nil {
+		t.Fatal("a 1100ms interval must be rejected")
+	}
+	if _, err := js.RegisterScheduledJob("tick", time.Second, noop); err != nil {
+		t.Errorf("re-registering the name after a rejection: %v", err)
+	}
+}
+
 func TestCompat_DuplicateTaskNameRejected(t *testing.T) {
 	js := New(newRedis(t), []string{"q0"})
 	if err := js.RegisterTaskHandler("dup", func(context.Context, []byte) error { return nil }); err != nil {

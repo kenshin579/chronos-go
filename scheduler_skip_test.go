@@ -263,12 +263,12 @@ func TestScheduler_SkipIfStillRunning_HoldsAcrossLeaderFailover(t *testing.T) {
 	}
 	leader.Shutdown(context.Background()) // the follower takes over mid-run
 
-	time.Sleep(4 * time.Second)
+	// The run takes 3s. The new leader resumes at the first trigger after it
+	// ends, and its 1s tick can pick that trigger up a second late, so wait for
+	// the second run rather than a fixed window.
+	waitFor(t, 8*time.Second, "the new leader to resume once the run ends", func() bool { return runs.Load() >= 2 })
 	if p := peak.Load(); p != 1 {
 		t.Errorf("peak concurrent runs = %d, want 1 across the handover", p)
-	}
-	if r := runs.Load(); r < 2 {
-		t.Errorf("runs = %d, want >= 2 (the new leader must resume once the run ends)", r)
 	}
 	st, err := NewInspector(client).SchedulerStatus(context.Background())
 	if err != nil || len(st.Schedules) != 1 {

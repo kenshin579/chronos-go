@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -91,11 +92,15 @@ func newScheduler(r redis.UniversalClient, cfg SchedulerConfig, keys base.Keys) 
 	}
 }
 
-// register adds an entry after resolving options.
-func (s *Scheduler) register(spec string, sched cronSchedule, kind string, payload []byte, opts []Option) {
+// register adds an entry after resolving options. It rejects, and does not
+// add, an entry with an option a schedule cannot honor.
+func (s *Scheduler) register(spec string, sched cronSchedule, kind string, payload []byte, opts []Option) error {
 	o := enqueueOptions{queue: DefaultQueue, maxRetry: DefaultMaxRetry}
 	for _, opt := range opts {
 		opt.apply(&o)
+	}
+	if err := o.errForSchedule(); err != nil {
+		return err
 	}
 	// The schedule ID must disambiguate jobs that share a kind and spec but differ
 	// by queue or payload — otherwise their dedup keys, task keys, and lastFired
@@ -107,30 +112,76 @@ func (s *Scheduler) register(spec string, sched cronSchedule, kind string, paylo
 		maxRetry: o.maxRetry, noArch: o.noArchive, misfire: o.misfire,
 		retention: o.retention, schedule: sched, skipIfRunning: o.skipIfRunning,
 	})
+	return nil
 }
 
-// RegisterInterval registers args to be enqueued every interval (>= 1s). Any
-// sub-second component is truncated to whole seconds (e.g. 1500ms behaves as 1s).
+// validateInterval checks an interval schedule's period: at least 1s, since a
+// sub-second schedule cannot survive leader failover, and whole seconds, since
+// triggers are tracked in unix seconds (1500ms would run every 1s). The error
+// has no "chronos:" prefix; callers add one with their context.
+func validateInterval(d time.Duration) error {
+	if d < time.Second {
+		return errors.New("interval must be >= 1s (sub-second schedules cannot survive leader failover)")
+	}
+	if d%time.Second != 0 {
+		return fmt.Errorf("interval must be a whole number of seconds, got %v (triggers are tracked in whole seconds)", d)
+	}
+	return nil
+}
+
+// everyInterval returns the period of an "@every <duration>" cron spec, after
+// an optional CRON_TZ= / TZ= prefix, and whether spec is one. Call it only on a
+// spec cron has already parsed, so the duration is known to be valid.
+func everyInterval(spec string) (time.Duration, bool) {
+	s := strings.TrimSpace(spec)
+	if strings.HasPrefix(s, "CRON_TZ=") || strings.HasPrefix(s, "TZ=") {
+		_, rest, ok := strings.Cut(s, " ")
+		if !ok {
+			return 0, false
+		}
+		s = strings.TrimSpace(rest)
+	}
+	rest, ok := strings.CutPrefix(s, "@every ")
+	if !ok {
+		return 0, false
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(rest))
+	if err != nil {
+		return 0, false
+	}
+	return d, true
+}
+
+// RegisterInterval registers args to be enqueued every interval. The interval
+// must be at least 1s and a whole number of seconds (1500ms is rejected).
+// WithTaskID, WithUnique, WithProcessIn and WithProcessAt are rejected: a
+// schedule owns its task IDs and enqueues each trigger at its trigger time.
 // Register all schedules before calling Start (registration is not concurrency-
 // safe with the running tick loop).
 func RegisterInterval[T TaskArgs](s *Scheduler, interval time.Duration, args T, opts ...Option) error {
-	if interval < time.Second {
-		return errors.New("chronos: interval must be >= 1s (sub-second schedules cannot survive leader failover)")
+	if err := validateInterval(interval); err != nil {
+		return fmt.Errorf("chronos: %w", err)
 	}
 	payload, err := encodeArgs(args)
 	if err != nil {
 		return err
 	}
 	var zero T
-	s.register("@every "+interval.String(), cron.Every(interval), zero.Kind(), payload, opts)
-	return nil
+	return s.register("@every "+interval.String(), cron.Every(interval), zero.Kind(), payload, opts)
 }
 
 // RegisterCron registers args to be enqueued on a standard 5-field cron spec.
+// An "@every <duration>" spec follows RegisterInterval's rules, and the same
+// options are rejected.
 func RegisterCron[T TaskArgs](s *Scheduler, spec string, args T, opts ...Option) error {
 	sched, err := cron.ParseStandard(spec)
 	if err != nil {
 		return fmt.Errorf("chronos: invalid cron spec %q: %w", spec, err)
+	}
+	if d, ok := everyInterval(spec); ok {
+		if err := validateInterval(d); err != nil {
+			return fmt.Errorf("chronos: invalid cron spec %q: %w", spec, err)
+		}
 	}
 	// robfig/cron defaults SpecSchedule.Location to time.Local for a spec without a
 	// CRON_TZ=/TZ= prefix, and SpecSchedule.Next evaluates in that Location — so
@@ -147,8 +198,7 @@ func RegisterCron[T TaskArgs](s *Scheduler, spec string, args T, opts ...Option)
 		return err
 	}
 	var zero T
-	s.register(spec, sched, zero.Kind(), payload, opts)
-	return nil
+	return s.register(spec, sched, zero.Kind(), payload, opts)
 }
 
 // Start launches leader election and the tick loop. Safe to call on every

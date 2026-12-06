@@ -145,10 +145,45 @@ type enqueueOptions struct {
 	noArchive         bool
 	processAt         time.Time     // zero = immediate
 	processAtAbsolute bool          // set by WithProcessAt (not WithProcessIn)
+	processIn         bool          // set by WithProcessIn
 	uniqueTTL         time.Duration // > 0 enables unique deduplication
 	misfire           MisfirePolicy // used by scheduler registrations only
+	misfireSet        bool          // WithMisfirePolicy was given (its default value included)
 	retention         time.Duration // > 0 keeps the completed task for inspection
 	skipIfRunning     bool          // used by scheduler registrations only
+}
+
+// errForSchedule reports the options a schedule cannot honor. A schedule owns
+// its task IDs (<schedule ID>:<trigger unix time>) and enqueues each trigger at
+// its trigger time, so these would be dropped without effect.
+func (o *enqueueOptions) errForSchedule() error {
+	var errs []error
+	if o.taskID != "" {
+		errs = append(errs, errors.New("chronos: WithTaskID cannot be used on a schedule (each trigger's task ID is <schedule ID>:<trigger time>)"))
+	}
+	if o.uniqueTTL > 0 {
+		errs = append(errs, errors.New("chronos: WithUnique cannot be used on a schedule (to keep runs from overlapping, use WithSkipIfStillRunning)"))
+	}
+	if o.processAtAbsolute {
+		errs = append(errs, errors.New("chronos: WithProcessAt cannot be used on a schedule (each trigger is enqueued at its trigger time)"))
+	}
+	if o.processIn {
+		errs = append(errs, errors.New("chronos: WithProcessIn cannot be used on a schedule (each trigger is enqueued at its trigger time)"))
+	}
+	return errors.Join(errs...)
+}
+
+// errScheduleOnly reports the options only a schedule can honor, for a plain
+// Enqueue, a chain or a group, where they would be dropped without effect.
+func (o *enqueueOptions) errScheduleOnly() error {
+	var errs []error
+	if o.misfireSet {
+		errs = append(errs, errors.New("chronos: WithMisfirePolicy only applies to RegisterInterval / RegisterCron"))
+	}
+	if o.skipIfRunning {
+		errs = append(errs, errors.New("chronos: WithSkipIfStillRunning only applies to RegisterInterval / RegisterCron"))
+	}
+	return errors.Join(errs...)
 }
 
 // Option customizes a single Enqueue call.
@@ -171,6 +206,8 @@ func WithQueue(name string) Option {
 // This is not deduplication: enqueueing twice with the same ID does not reject
 // the second call — it may overwrite the existing task's body and enqueue it
 // again. For content-based duplicate suppression use WithUnique.
+//
+// RegisterInterval / RegisterCron and chains reject it: they own their task IDs.
 func WithTaskID(id string) Option {
 	return optionFunc(func(o *enqueueOptions) { o.taskID = id })
 }
@@ -193,7 +230,8 @@ func WithDeadLetterDiscard() Option {
 }
 
 // WithProcessAt schedules the task to first become available at t. A non-future
-// time enqueues immediately.
+// time enqueues immediately. RegisterInterval / RegisterCron reject it: a
+// schedule enqueues each trigger at its trigger time.
 func WithProcessAt(t time.Time) Option {
 	return optionFunc(func(o *enqueueOptions) {
 		o.processAt = t
@@ -202,9 +240,13 @@ func WithProcessAt(t time.Time) Option {
 }
 
 // WithProcessIn schedules the task to first become available after d. A
-// non-positive d enqueues immediately.
+// non-positive d enqueues immediately. RegisterInterval / RegisterCron reject
+// it: a schedule enqueues each trigger at its trigger time.
 func WithProcessIn(d time.Duration) Option {
-	return optionFunc(func(o *enqueueOptions) { o.processAt = time.Now().Add(d) })
+	return optionFunc(func(o *enqueueOptions) {
+		o.processAt = time.Now().Add(d)
+		o.processIn = true
+	})
 }
 
 // WithUnique deduplicates tasks by (kind + payload): while a matching task is
@@ -218,6 +260,9 @@ func WithProcessIn(d time.Duration) Option {
 // scheduled / retry backoff) where no worker is renewing it; set it comfortably
 // above the expected total waiting time. For a delayed task the lock TTL is
 // automatically extended to cover the delay.
+//
+// RegisterInterval / RegisterCron and chains reject it. To keep a scheduled job
+// from overlapping itself, use WithSkipIfStillRunning.
 func WithUnique(ttl time.Duration) Option {
 	return optionFunc(func(o *enqueueOptions) {
 		if ttl > 0 {
@@ -246,10 +291,13 @@ func WithRetention(d time.Duration) Option {
 }
 
 // WithMisfirePolicy sets how a scheduled job handles missed triggers (after a
-// leader-election gap or downtime). Only meaningful for RegisterInterval /
-// RegisterCron; ignored by a plain Enqueue. Defaults to MisfireSkip.
+// leader-election gap or downtime). Defaults to MisfireSkip. Only for
+// RegisterInterval / RegisterCron: Enqueue, chains and groups reject it.
 func WithMisfirePolicy(p MisfirePolicy) Option {
-	return optionFunc(func(o *enqueueOptions) { o.misfire = p })
+	return optionFunc(func(o *enqueueOptions) {
+		o.misfire = p
+		o.misfireSet = true
+	})
 }
 
 // WithSkipIfStillRunning keeps a scheduled job from overlapping itself: a
@@ -267,7 +315,7 @@ func WithMisfirePolicy(p MisfirePolicy) Option {
 // off every later trigger until the task is deleted, for example with
 // Inspector.DeleteTask; the growing Skipped count makes that visible.
 //
-// Only meaningful for RegisterInterval / RegisterCron; ignored by a plain Enqueue.
+// Only for RegisterInterval / RegisterCron: Enqueue, chains and groups reject it.
 func WithSkipIfStillRunning() Option {
 	return optionFunc(func(o *enqueueOptions) { o.skipIfRunning = true })
 }
@@ -279,6 +327,9 @@ func Enqueue[T TaskArgs](ctx context.Context, c *Client, args T, opts ...Option)
 	options := enqueueOptions{queue: DefaultQueue, maxRetry: DefaultMaxRetry}
 	for _, opt := range opts {
 		opt.apply(&options)
+	}
+	if err := options.errScheduleOnly(); err != nil {
+		return nil, err
 	}
 
 	id := options.taskID

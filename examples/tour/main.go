@@ -3,8 +3,9 @@
 // the Inspector, the distributed scheduler with leader failover, the retention
 // janitor, the heartbeat, weighted priority queues, completed-task retention,
 // task chains, task groups, workflows (fan-out/fan-in with results), group
-// member chains (fan-out of pipelines), queue pause/resume, and schedules that
-// skip a trigger while their previous run is unfinished. It is not a test — it is meant to be *watched*:
+// member chains (fan-out of pipelines), queue pause/resume, schedules that
+// skip a trigger while their previous run is unfinished, and the checks that
+// reject settings a schedule or a task cannot honor. It is not a test — it is meant to be *watched*:
 // run it and read the output to see tasks being enqueued, processed, retried,
 // dead-lettered, delayed, deduplicated, scheduled across a leader hand-off,
 // auto-cleaned, and kept alive past RecoverMinIdle by the heartbeat.
@@ -741,6 +742,26 @@ func main() {
 	shutSync, cancelSync := context.WithTimeout(context.Background(), 3*time.Second)
 	_ = syncSrv.Shutdown(shutSync)
 	cancelSync()
+
+	section("18) 설정 검증: 효과 없는 옵션이나 간격은 등록할 때 바로 에러")
+	// 예전에는 에러 없이 버려지거나 잘리던 설정이다. 이제 등록과 enqueue 가 이유를 담은
+	// 에러를 돌려준다. vs 는 Start 하지 않으므로 아무것도 실행되지 않는다.
+	vs := chronos.NewScheduler(rdb, chronos.SchedulerConfig{})
+	show := func(what string, err error) {
+		if err == nil {
+			fmt.Printf("   ✅ %s → 받아들임\n", what)
+			return
+		}
+		fmt.Printf("   🚫 %s\n      → %v\n", what, err)
+	}
+	show("RegisterInterval(1분, WithUnique(1분))",
+		chronos.RegisterInterval(vs, time.Minute, GreetArgs{Name: "v"}, chronos.WithUnique(time.Minute)))
+	show("RegisterInterval(1.5초)", chronos.RegisterInterval(vs, 1500*time.Millisecond, GreetArgs{Name: "v"}))
+	show(`RegisterCron("@every 500ms")`, chronos.RegisterCron(vs, "@every 500ms", GreetArgs{Name: "v"}))
+	_, enqErr := chronos.Enqueue(ctx, client, GreetArgs{Name: "v"}, chronos.WithMisfirePolicy(chronos.MisfireFireOnce))
+	show("Enqueue(WithMisfirePolicy)", enqErr)
+	show("RegisterInterval(1분, WithSkipIfStillRunning()) — 겹침 방지는 이 옵션으로",
+		chronos.RegisterInterval(vs, time.Minute, GreetArgs{Name: "v"}, chronos.WithSkipIfStillRunning()))
 
 	fmt.Println("\n───────────────────────────────────────────────")
 	fmt.Println("투어 완료. 위 로그가 chronos-go가 실제로 동작하는 모습입니다.")

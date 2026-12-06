@@ -265,6 +265,9 @@ func resolveChainOptions(opts []Option) (enqueueOptions, error) {
 	if o.uniqueTTL > 0 {
 		return o, errors.New("chronos: WithUnique is not supported inside a chain")
 	}
+	if err := o.errScheduleOnly(); err != nil {
+		return o, err
+	}
 	return o, nil
 }
 

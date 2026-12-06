@@ -23,6 +23,9 @@
 > 진행 (2026-12-06): S1·S4 는 스케줄 옵션 `WithSkipIfStillRunning()` 으로 해결했다. 아래 S1 개선안의 TTL 락 대신
 > 앞 회차 태스크의 state 를 enqueue Lua 안에서 확인하고, 실패한 회차는 다음 트리거 전까지만 재시도한다.
 > 스케줄 기본 재시도 25회는 바꾸지 않았다. 호환 어댑터는 interval·cron 잡 모두 이 옵션을 켠다.
+> S3·S6 은 등록 시점 거절로 해결했다. 스케줄 등록은 `WithTaskID`·`WithUnique`·`WithProcessIn/At` 과 1초 미만이거나
+> 초 단위가 아닌 interval(`RegisterCron` 의 `@every` 포함)을 에러로 돌려주고, `Enqueue`·체인·그룹은 스케줄 전용
+> `WithMisfirePolicy`·`WithSkipIfStillRunning` 을 거절한다. 사용자가 한 명뿐이라 경고 단계 없이 minor 에서 바꿨다.
 
 이미 README "Known limitations" 에 적힌 한계(리더가 dedup TTL 보다 오래 멈췄다 깨어나면 같은 트리거를 한 번 더 낼 수
 있음)는 [6. 참고](#6-참고-이미-문서화된-한계)에 따로 둔다.
