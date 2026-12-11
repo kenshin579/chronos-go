@@ -180,11 +180,14 @@ type SchedulerStatus struct {
 
 // ScheduleInfo is one schedule's registry entry merged with its fire history.
 type ScheduleInfo struct {
-	ID        string
-	Kind      string // "" for fire-history-only entries (pre-registry leftovers)
-	Queue     string
-	Spec      string    // "@every 30s" or a 5-field cron expression
-	LastFired time.Time // zero if the schedule never fired
+	ID    string
+	Kind  string // "" for fire-history-only entries (pre-registry leftovers)
+	Queue string
+	Spec  string // "@every 30s" or a 5-field cron expression
+	// LastFired is the trigger the schedule last fired, zero if it never
+	// fired. The leader records it at most once a second, so for a sub-second
+	// schedule it can trail the latest trigger by up to a second.
+	LastFired time.Time
 	LastSeen  time.Time // zero for fire-history-only entries
 	Stale     bool      // registry entry not refreshed within staleAfter
 	// Skipped counts the triggers skipped because the previous run had not
@@ -218,7 +221,7 @@ func (i *Inspector) SchedulerStatus(ctx context.Context) (*SchedulerStatus, erro
 	}
 	firedAt := make(map[string]int64, len(fired))
 	for _, f := range fired {
-		firedAt[f.ID] = f.LastFired
+		firedAt[f.ID] = f.LastFiredMs
 	}
 
 	st := &SchedulerStatus{LeaderID: leader, Schedules: make([]ScheduleInfo, 0, len(registry)+len(fired))}
@@ -232,13 +235,13 @@ func (i *Inspector) SchedulerStatus(ctx context.Context) (*SchedulerStatus, erro
 			Skipped:  skipped[m.ID],
 		}
 		if ts, ok := firedAt[m.ID]; ok {
-			info.LastFired = time.Unix(ts, 0)
+			info.LastFired = time.UnixMilli(ts)
 		}
 		st.Schedules = append(st.Schedules, info)
 	}
 	for _, f := range fired { // history-only leftovers keep working
 		if !seen[f.ID] {
-			st.Schedules = append(st.Schedules, ScheduleInfo{ID: f.ID, LastFired: time.Unix(f.LastFired, 0)})
+			st.Schedules = append(st.Schedules, ScheduleInfo{ID: f.ID, LastFired: time.UnixMilli(f.LastFiredMs)})
 		}
 	}
 	return st, nil

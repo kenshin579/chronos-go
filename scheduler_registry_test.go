@@ -142,14 +142,18 @@ func TestSchedulerStatus_MergesHistoryOnlyEntries(t *testing.T) {
 	client := testutil.NewRedis(t)
 	ctx := context.Background()
 	// 레지스트리 없이 발화 이력만 있는 구버전 잔재.
+	// legacy#9 은 v1.3 키(초)만, fresh#8 은 새 키(밀리초)만 있다.
 	client.Set(ctx, "chronos:sched:legacy#9:last", 1700000000, 0)
+	client.Set(ctx, "chronos:sched:fresh#8:last-ms", 1700000000250, 0)
 	insp := NewInspector(client)
 	st, err := insp.SchedulerStatus(ctx)
-	if err != nil || len(st.Schedules) != 1 {
+	if err != nil || len(st.Schedules) != 2 {
 		t.Fatalf("status: %+v err=%v", st, err)
 	}
-	sc := st.Schedules[0]
-	if sc.ID != "legacy#9" || sc.LastFired.Unix() != 1700000000 || sc.Kind != "" || sc.Stale {
-		t.Errorf("history-only entry wrong: %+v", sc)
+	for _, sc := range st.Schedules {
+		want := map[string]int64{"legacy#9": 1700000000000, "fresh#8": 1700000000250}[sc.ID]
+		if want == 0 || sc.LastFired.UnixMilli() != want || sc.Kind != "" || sc.Stale {
+			t.Errorf("history-only entry wrong: %+v", sc)
+		}
 	}
 }

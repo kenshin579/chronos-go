@@ -1,6 +1,9 @@
 package base
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 // TaskState is the lifecycle stage of a task.
 type TaskState int
@@ -96,12 +99,16 @@ type TaskMessage struct {
 	// CompletedAt is the unix time the task finished successfully. Set only
 	// when the task is kept (Retention > 0).
 	CompletedAt int64 `json:"completed_at,omitempty"`
-	// RetryUntil, when non-zero, is the unix time a retry must start before: a
-	// failure whose next retry would start at or after it is dead-lettered
-	// instead. The scheduler sets it to a WithSkipIfStillRunning schedule's next
-	// trigger, so a failing run gives way to that trigger rather than holding it
-	// off through a long backoff.
-	RetryUntil int64 `json:"retry_until,omitzero"`
+	// RetryUntilMs, when non-zero, is the unix time in milliseconds a retry
+	// must start before: a failure whose next retry could start at or after it
+	// is dead-lettered instead. The scheduler sets it to a
+	// WithSkipIfStillRunning schedule's next trigger, so a failing run gives way
+	// to that trigger rather than holding it off through a long backoff.
+	RetryUntilMs int64 `json:"retry_until_ms,omitzero"`
+	// LegacyRetryUntil is RetryUntilMs in unix seconds, as v1.3 and earlier
+	// wrote it. It is only read, for tasks enqueued before an upgrade. Remove
+	// in v1.5.0.
+	LegacyRetryUntil int64 `json:"retry_until,omitzero"`
 
 	// Chain holds this task's pending successors: Chain[0] is enqueued when
 	// this task succeeds, carrying Chain[1:] as its own tail. Empty for tasks
@@ -153,6 +160,19 @@ type TaskMessage struct {
 	// script copies it onto the callback message (with ChainID/ChainIndex) so
 	// the chain continues after the fan-in.
 	GroupCallbackChain []ChainLink `json:"group_cb_chain,omitempty"`
+}
+
+// RetryDeadline returns the time a retry must start before, or the zero time
+// if the task has none. It reads RetryUntilMs, or LegacyRetryUntil for a task
+// enqueued before the upgrade to milliseconds.
+func (m *TaskMessage) RetryDeadline() time.Time {
+	switch {
+	case m.RetryUntilMs > 0:
+		return time.UnixMilli(m.RetryUntilMs)
+	case m.LegacyRetryUntil > 0:
+		return time.Unix(m.LegacyRetryUntil, 0)
+	}
+	return time.Time{}
 }
 
 // EncodeMessage serializes a TaskMessage for storage in Redis.

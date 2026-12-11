@@ -99,8 +99,8 @@ func (r *RDB) LeaderID(ctx context.Context) (string, error) {
 
 // ScheduleFireInfo is one schedule that has fired at least once.
 type ScheduleFireInfo struct {
-	ID        string
-	LastFired int64 // unix seconds
+	ID          string
+	LastFiredMs int64 // unix milliseconds
 }
 
 // ScanSchedules lists schedules that have ever fired, with their last-fired
@@ -108,14 +108,42 @@ type ScheduleFireInfo struct {
 // fired schedules are invisible (they live only in scheduler process memory).
 // The keys carry no hash tag, so on a cluster they spread across slots — scan
 // every master.
+//
+// Until v1.5.0 it also reads the legacy keys (unix seconds) that a leader has
+// not migrated yet, such as a schedule no longer registered anywhere; a
+// schedule with both keys reports the new one.
 func (r *RDB) ScanSchedules(ctx context.Context) ([]ScheduleFireInfo, error) {
-	// Derive the scan pattern (and trim bounds) from the canonical key builder
-	// so a key-shape change cannot silently break this scan.
-	pattern := r.keys.ScheduleLastFiredKey("*")
+	current, err := r.scanLastFired(ctx, r.keys.ScheduleLastFiredKey("*"), 1)
+	if err != nil {
+		return nil, err
+	}
+	legacy, err := r.scanLastFired(ctx, r.keys.LegacyScheduleLastFiredKey("*"), 1000)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ScheduleFireInfo, 0, len(current)+len(legacy))
+	for id, ms := range current {
+		out = append(out, ScheduleFireInfo{ID: id, LastFiredMs: ms})
+	}
+	for id, ms := range legacy {
+		if _, ok := current[id]; !ok {
+			out = append(out, ScheduleFireInfo{ID: id, LastFiredMs: ms})
+		}
+	}
+	return out, nil
+}
+
+// scanLastFired scans the keys matching pattern, a key builder's output for
+// the schedule ID "*", and returns each schedule's value times scale, keyed by
+// schedule ID. Deriving the pattern and trim bounds from the canonical key
+// builder keeps a key-shape change from silently breaking the scan.
+func (r *RDB) scanLastFired(ctx context.Context, pattern string, scale int64) (map[string]int64, error) {
 	star := strings.Index(pattern, "*")
 	prefix, suffix := pattern[:star], pattern[star+1:]
 
-	collect := func(ctx context.Context, c redis.UniversalClient, out *[]ScheduleFireInfo, mu *sync.Mutex) error {
+	out := make(map[string]int64)
+	var mu sync.Mutex
+	collect := func(ctx context.Context, c redis.UniversalClient) error {
 		iter := c.Scan(ctx, 0, prefix+"*"+suffix, 100).Iterator()
 		for iter.Next(ctx) {
 			key := iter.Val()
@@ -126,29 +154,27 @@ func (r *RDB) ScanSchedules(ctx context.Context) ([]ScheduleFireInfo, error) {
 			if err != nil {
 				return err
 			}
-			ts, err := strconv.ParseInt(raw, 10, 64)
+			v, err := strconv.ParseInt(raw, 10, 64)
 			if err != nil {
 				continue // foreign key shape; skip
 			}
 			id := strings.TrimSuffix(strings.TrimPrefix(key, prefix), suffix)
 			mu.Lock()
-			*out = append(*out, ScheduleFireInfo{ID: id, LastFired: ts})
+			out[id] = v * scale
 			mu.Unlock()
 		}
 		return iter.Err()
 	}
 
-	var out []ScheduleFireInfo
-	var mu sync.Mutex
 	if cc, ok := r.client.(*redis.ClusterClient); ok {
 		if err := cc.ForEachMaster(ctx, func(ctx context.Context, m *redis.Client) error {
-			return collect(ctx, m, &out, &mu)
+			return collect(ctx, m)
 		}); err != nil {
 			return nil, err
 		}
 		return out, nil
 	}
-	if err := collect(ctx, r.client, &out, &mu); err != nil {
+	if err := collect(ctx, r.client); err != nil {
 		return nil, err
 	}
 	return out, nil

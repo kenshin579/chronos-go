@@ -135,10 +135,19 @@ func (k Keys) ScheduleRunKey(qname, scheduleID string) string {
 	return k.QueueKeyPrefix(qname) + "sched-run:" + scheduleID
 }
 
-// ScheduleLastFiredKey is the STRING key holding the unix time a schedule last
-// fired, used to compute missed triggers across leader changes. It is global
-// (no queue hash tag) because a schedule is not tied to one queue's slot.
+// ScheduleLastFiredKey is the STRING key holding the unix time, in
+// milliseconds, of the trigger a schedule last fired, used to compute missed
+// triggers across leader changes. It is global (no queue hash tag) because a
+// schedule is not tied to one queue's slot. The unit is in the name so a value
+// in another unit can never be misread as this one.
 func (k Keys) ScheduleLastFiredKey(scheduleID string) string {
+	return k.prefix + ":sched:" + scheduleID + ":last-ms"
+}
+
+// LegacyScheduleLastFiredKey is the key v1.3 and earlier kept a schedule's
+// lastFired in, as unix seconds. It is only read, to carry a schedule's place
+// over to ScheduleLastFiredKey, and deleted. Remove in v1.5.0.
+func (k Keys) LegacyScheduleLastFiredKey(scheduleID string) string {
 	return k.prefix + ":sched:" + scheduleID + ":last"
 }
 
@@ -168,4 +177,7 @@ func UniqueKey(qname, suffix string) string    { return DefaultKeys.UniqueKey(qn
 func PeriodicDedupKey(qname, id string) string { return DefaultKeys.PeriodicDedupKey(qname, id) }
 func ScheduleLastFiredKey(scheduleID string) string {
 	return DefaultKeys.ScheduleLastFiredKey(scheduleID)
+}
+func LegacyScheduleLastFiredKey(scheduleID string) string {
+	return DefaultKeys.LegacyScheduleLastFiredKey(scheduleID)
 }

@@ -24,7 +24,8 @@ func TestDefaultKeysUnchanged(t *testing.T) {
 		{SchedulesKey(), "chronos:schedules"},
 		{LeaderKey(), "chronos:leader"},
 		{LeaderResignChannel(), "chronos:leader:resign"},
-		{ScheduleLastFiredKey("s1"), "chronos:sched:s1:last"},
+		{ScheduleLastFiredKey("s1"), "chronos:sched:s1:last-ms"},
+		{LegacyScheduleLastFiredKey("s1"), "chronos:sched:s1:last"},
 	}
 	for _, tt := range tests {
 		if tt.got != tt.want {
@@ -55,7 +56,8 @@ func TestCustomPrefix(t *testing.T) {
 		{k.SchedulesKey(), "myapp:schedules"},
 		{k.LeaderKey(), "myapp:leader"},
 		{k.LeaderResignChannel(), "myapp:leader:resign"},
-		{k.ScheduleLastFiredKey("s1"), "myapp:sched:s1:last"},
+		{k.ScheduleLastFiredKey("s1"), "myapp:sched:s1:last-ms"},
+		{k.LegacyScheduleLastFiredKey("s1"), "myapp:sched:s1:last"},
 	}
 	for _, tt := range tests {
 		if tt.got != tt.want {

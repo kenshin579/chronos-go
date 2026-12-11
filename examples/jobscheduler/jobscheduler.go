@@ -123,9 +123,6 @@ func (a *adapter) jobOptions(taskName string) []chronos.Option {
 }
 
 func (a *adapter) RegisterScheduledJob(taskName string, interval time.Duration, fn SchedulerJobFunc) (string, error) {
-	if interval < time.Second {
-		return "", errors.New("jobscheduler: interval must be >= 1s")
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.checkDup(taskName); err != nil {

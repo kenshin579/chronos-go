@@ -66,8 +66,9 @@ func TestPruneSchedules(t *testing.T) {
 	client.HSet(ctx, base.DefaultKeys.SchedulesKey(), "ghost#2",
 		fmt.Sprintf(`{"kind":"report:daily","queue":"default","spec":"30 9 * * *","registered_at":%d,"last_seen":%d}`, old, old))
 	// 발화 이력도 심어 둔다 — 함께 지워지지 않으면 inspector 가 kind="" 항목으로 되살린다.
-	client.Set(ctx, base.DefaultKeys.ScheduleLastFiredKey("ghost#2"), 1700000000, 0)
-	client.Set(ctx, base.DefaultKeys.ScheduleLastFiredKey("mine#1"), 1700000001, 0)
+	client.Set(ctx, base.DefaultKeys.ScheduleLastFiredKey("ghost#2"), 1700000000000, 0)
+	client.Set(ctx, base.DefaultKeys.LegacyScheduleLastFiredKey("ghost#2"), 1700000000, 0)
+	client.Set(ctx, base.DefaultKeys.ScheduleLastFiredKey("mine#1"), 1700000001000, 0)
 
 	n, err := r.PruneSchedules(ctx, []string{"mine#1"}, time.Now().Add(-time.Minute))
 	if err != nil {
@@ -98,6 +99,9 @@ func TestPruneSchedules(t *testing.T) {
 
 	if n, err := client.Exists(ctx, base.DefaultKeys.ScheduleLastFiredKey("ghost#2")).Result(); err != nil || n != 0 {
 		t.Errorf("ghost last-fired key = %d err=%v, want deleted", n, err)
+	}
+	if n, err := client.Exists(ctx, base.DefaultKeys.LegacyScheduleLastFiredKey("ghost#2")).Result(); err != nil || n != 0 {
+		t.Errorf("ghost legacy last-fired key = %d err=%v, want deleted", n, err)
 	}
 	if n, err := client.Exists(ctx, base.DefaultKeys.ScheduleLastFiredKey("mine#1")).Result(); err != nil || n != 1 {
 		t.Errorf("own last-fired key = %d err=%v, want kept", n, err)

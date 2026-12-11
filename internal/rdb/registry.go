@@ -110,9 +110,11 @@ func (r *RDB) PruneSchedules(ctx context.Context, keepIDs []string, staleBefore 
 	// One key at a time: last-fired keys are global (no queue hash tag), so a
 	// multi-key DEL would cross slots on Redis Cluster. Best-effort — the
 	// registry entry is already gone, and a surviving last-fired key only
-	// resurfaces as a kind-less fire-history entry.
+	// resurfaces as a kind-less fire-history entry. The legacy key goes too: a
+	// schedule pruned before any leader migrated it still has one (until v1.5.0).
 	for _, f := range fields {
 		r.client.Del(ctx, r.keys.ScheduleLastFiredKey(f))
+		r.client.Del(ctx, r.keys.LegacyScheduleLastFiredKey(f))
 	}
 	return len(fields), nil
 }

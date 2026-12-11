@@ -42,7 +42,7 @@ The core idea: **immediate work rides a Redis Stream; everything time-based live
 - **Immediate queue** — one Redis Stream per queue with a single consumer group. Workers `XREADGROUP` (blocking, batched via `COUNT` + pipelining), run the handler, then `XACK` + `XDEL`. Queues are selected by smooth weighted round-robin (`wrr.go`), or strictly by weight with `StrictPriority`.
 - **Delayed / retry / archived / completed** — sorted sets scored by process-at / retry-at / died-at / expire-at. A forwarder (`internal/rdb/forward.go`) promotes due entries into the Stream.
 - **Crash recovery** — a recoverer `XAUTOCLAIM`s Stream entries whose worker went silent and re-queues or dead-letters them; attempt counts live in the task HASH.
-- **Scheduler** — a Redis leader election (`SET NX PX` lock + pub/sub resignation, `internal/rdb/leader.go`) ensures **one instance** runs the tick loop. Each trigger enqueues under a deterministic dedup key `<schedule>:<trigger-unix>`, so a split-brain hand-off cannot double-enqueue.
+- **Scheduler** — a Redis leader election (`SET NX PX` lock + pub/sub resignation, `internal/rdb/leader.go`) ensures **one instance** runs the check loop, which wakes at the earliest next trigger (at most 1s apart). Each trigger enqueues under a deterministic dedup key `<schedule>:<trigger-unix-ms>`, so a split-brain hand-off cannot double-enqueue.
 - **Heartbeat** — refreshes in-flight tasks' PEL idle (`XCLAIM ... JUSTID`) and unique-lock TTL, so long-running work is neither reclaimed nor loses its lock mid-processing.
 - **Janitor** — trims dead-lettered and retained-completed tasks by age and count so Redis memory stays bounded.
 

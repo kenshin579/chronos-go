@@ -30,9 +30,9 @@ long processing.
   keys).
 - **Reliable** — automatic retries with exponential backoff + jitter, crash
   recovery (`XAUTOCLAIM`), dead-letter with an `OnDeadLetter` hook.
-- **Distributed scheduler** — interval & cron jobs. A Redis leader election
-  ensures **only one instance enqueues** each trigger; a deterministic task ID
-  fences duplicates during leader hand-off.
+- **Distributed scheduler** — interval & cron jobs, with intervals down to
+  50ms. A Redis leader election ensures **only one instance enqueues** each
+  trigger; a deterministic task ID fences duplicates during leader hand-off.
 - **Delayed execution & de-duplication** — `WithProcessIn` / `WithProcessAt`,
   and `WithUnique` to collapse duplicate work.
 - **Weighted priority queues** — queue weights are honored via smooth weighted
@@ -294,8 +294,11 @@ the elected leader enqueues, so a job fires **once** cluster-wide.
 ```go
 sched := chronos.NewScheduler(rdb, chronos.SchedulerConfig{})
 
-// every 30s (interval must be >= 1s and whole seconds)
+// every 30s
 chronos.RegisterInterval(sched, 30*time.Second, HealthCheckArgs{})
+
+// every 250ms (any whole number of milliseconds from 50ms)
+chronos.RegisterInterval(sched, 250*time.Millisecond, PollArgs{})
 
 // standard 5-field cron
 chronos.RegisterCron(sched, "0 0 * * *", DailyReportArgs{})
@@ -304,16 +307,22 @@ sched.Start(ctx)          // safe on every instance
 defer sched.Shutdown(ctx)
 ```
 
+The leader wakes at each schedule's next trigger (and at least once a
+second), so a trigger is enqueued within a few milliseconds of its time.
+Interval triggers fall on a grid that starts at a whole second: a 250ms job
+fires at .000, .250, .500 and .750 of each second, a 1s or longer one on
+whole seconds.
+
 Missed triggers (after a leader-election gap) are handled by a per-job
 `WithMisfirePolicy` — `MisfireSkip` (default) or `MisfireFireOnce`.
 `MisfireSkip` drops only the triggers that were really missed: if the latest
-one is less than a second late it still fires. The leader checks schedules
-0.1s after each second, so a check delayed by a few ms never costs a 1s job a
-run.
+one is less than a second late it still fires. For a period of a second or
+less the latest trigger is always that recent, so there the two policies
+behave the same.
 
 Registration rejects what a schedule cannot honor instead of dropping it:
-an interval under 1s or not in whole seconds (`1500ms`; an `@every` cron spec
-follows the same rule), and `WithTaskID`, `WithUnique`, `WithProcessIn` or
+an interval under 50ms or not in whole milliseconds (`100500µs`; an `@every`
+cron spec follows the same rule), and `WithTaskID`, `WithUnique`, `WithProcessIn` or
 `WithProcessAt` (a schedule owns its task IDs and enqueues each trigger at its
 trigger time). The reverse holds too: `Enqueue`, chains and groups reject the
 schedule-only `WithMisfirePolicy` and `WithSkipIfStillRunning`.
@@ -329,9 +338,11 @@ chronos.RegisterInterval(sched, time.Minute, SyncArgs{}, chronos.WithSkipIfStill
 - A trigger is skipped while the previous run's task is unfinished: waiting
   in the queue, running, or waiting to retry. Skipped triggers are not replayed
   later. The Inspector counts them in `ScheduleInfo.Skipped`.
-- A failed run retries only while the retry starts before the next trigger;
+- A failed run retries only while the retry can start before the next
+  trigger, counting the forwarder's `ForwardInterval` (1s by default);
   otherwise it is dead-lettered, so a failing job keeps to its schedule rather
-  than its backoff.
+  than its backoff. A sub-second job's failed run is therefore dead-lettered
+  at once, and its next trigger acts as the retry.
 - A task stuck unfinished holds off the job until you delete it
   (`Inspector.DeleteTask`); a growing `Skipped` count is the sign.
 
@@ -340,6 +351,51 @@ web console can list them (with last-fired and liveness) even before they
 first fire; entries no scheduler has refreshed for a minute show as stale. A
 schedule's ID embeds its spec, so editing a cron leaves the old ID behind; a
 running scheduler prunes entries it no longer registers once they go stale.
+The leader records last-fired at most once a second, so for a sub-second job
+it can trail the latest trigger by up to a second.
+
+### Sub-second schedules
+
+A sub-second job is an ordinary schedule: every trigger enqueues one task,
+and `WithSkipIfStillRunning`, the misfire policy and the Inspector work as
+they do for a 1-minute job.
+
+50ms is the shortest period at which the leader lost no trigger when measured
+with ten such jobs due at the same instant, on macOS and on Linux. Below it, a
+leader that stalls for longer than a period (the OS waking it late, a slow
+Redis reply) merges the triggers in between into one. Shorter periods are
+rejected for that reason, not for their cost.
+
+MEASUREMENTS
+
+The cost grows with the trigger rate. Per job, counting the leader's enqueue
+and the worker's dequeue, read, mark and ack, with the default `LeaderTTL`:
+
+| Period | Tasks/s | Redis round trips/s | Live dedup keys | Fills `MaxCompleted` (10k) in |
+|---|---|---|---|---|
+| 50ms | 20 | ~100 | ~1,000 | ~8 min |
+| 100ms | 10 | ~50 | ~500 | ~17 min |
+| 200ms | 5 | ~25 | ~250 | ~33 min |
+| 1s | 1 | ~5 | ~50 | ~2.8 h |
+
+A 50ms job is the same load as twenty 1s jobs, small next to what one Redis
+serves. What does go wrong at short periods:
+
+- **A handler slower than the period** piles up runs. Add
+  `WithSkipIfStillRunning()` so a trigger is skipped while the previous run is
+  unfinished.
+- **`WithRetention`** keeps up to 10,000 completed tasks per queue: a 50ms job
+  fills that in minutes and pushes out every other task's history in the
+  queue. The same goes for dead-lettered tasks (`MaxArchived`).
+- **Many short jobs due at once** are enqueued one after another by the
+  leader; if a round takes longer than the period, triggers merge.
+
+So put a short-period job on its own queue and add `WithSkipIfStillRunning()`:
+
+```go
+chronos.RegisterInterval(sched, 100*time.Millisecond, PollArgs{},
+	chronos.WithQueue("poll"), chronos.WithSkipIfStillRunning())
+```
 
 ## Observability
 
@@ -386,8 +442,9 @@ See [`docs/OBSERVING.md`](docs/OBSERVING.md) for Redis-level inspection.
 - **Crash recovery**: a recoverer `XAUTOCLAIM`s entries whose worker went silent
   and re-queues or dead-letters them (attempts tracked in the task hash).
 - **Scheduler**: a leader (Redis `SET NX PX` lock + pub/sub resignation) runs the
-  tick loop; each trigger is enqueued under a deterministic dedup key
-  (`<schedule>:<trigger-unix>`) so a split-brain hand-off cannot double-enqueue.
+  check loop, waking at each schedule's next trigger; each trigger is enqueued
+  under a deterministic dedup key (`<schedule>:<trigger-unix-ms>`) so a
+  split-brain hand-off cannot double-enqueue.
 - **Heartbeat**: refreshes in-flight tasks' PEL idle (`XCLAIM ... JUSTID`) and
   unique-lock TTL so long-running work is safe.
 - **Keys** are wrapped in a `{queue}` hash tag so every multi-key Lua script is
@@ -509,8 +566,10 @@ redelivery, or a recoverer reclaiming a task idle longer than `RecoverMinIdle`),
 so handlers must be idempotent.
 
 - **Scheduler fencing** relies on a dedup TTL (`10 × LeaderTTL`), not a fencing
-  token: a leader paused longer than that window and then resumed could double-
-  fire a trigger. Instances must share one clock and `Location`.
+  token. A leader renews its lease before firing if the lease may have run
+  out, so a pause between checks is safe, but a pause longer than that window
+  in the middle of a check could double-fire a trigger. Instances must share
+  one clock and `Location`.
 - **Unique locks** cover in-flight tasks via heartbeat; a task waiting in the
   retry/scheduled set is covered only by its lock TTL, so set the TTL to exceed
   the task's total lifetime.
