@@ -306,8 +306,8 @@ func TestScheduler_SkipIfStillRunning_DeleteTaskUnblocks(t *testing.T) {
 	waitFor(t, 3*time.Second, "a trigger after the delete", func() bool { return streamLen() == 2 })
 }
 
-// The retry bound is the schedule's next trigger, so it follows cron specs
-// too; a schedule without the option sets no bound.
+// The retry bound is the schedule's next trigger, in milliseconds, so it
+// follows cron specs too; a schedule without the option sets no bound.
 func TestEnqueueTrigger_RetryUntilIsNextTrigger(t *testing.T) {
 	client := testutil.NewRedis(t)
 	ctx := context.Background()
@@ -320,12 +320,12 @@ func TestEnqueueTrigger_RetryUntilIsNextTrigger(t *testing.T) {
 	}
 
 	trigger := time.Date(2026, 12, 6, 10, 5, 0, 0, time.UTC)
-	for i, want := range []int64{trigger.Add(5 * time.Minute).Unix(), 0} {
+	for i, want := range []int64{trigger.Add(5 * time.Minute).UnixMilli(), 0} {
 		e := s.entries[i]
 		if err := s.enqueueTrigger(ctx, e, trigger); err != nil {
 			t.Fatalf("enqueue %d: %v", i, err)
 		}
-		raw, err := client.HGet(ctx, base.TaskKey("default", fmt.Sprintf("%s:%d", e.id, trigger.Unix())), "msg").Result()
+		raw, err := client.HGet(ctx, base.TaskKey("default", fmt.Sprintf("%s:%d", e.id, trigger.UnixMilli())), "msg").Result()
 		if err != nil {
 			t.Fatalf("task %d: %v", i, err)
 		}
@@ -333,25 +333,31 @@ func TestEnqueueTrigger_RetryUntilIsNextTrigger(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode %d: %v", i, err)
 		}
-		if msg.RetryUntil != want {
-			t.Errorf("entry %d: RetryUntil = %d, want %d", i, msg.RetryUntil, want)
+		if msg.RetryUntilMs != want || msg.LegacyRetryUntil != 0 {
+			t.Errorf("entry %d: RetryUntilMs = %d (legacy %d), want %d", i, msg.RetryUntilMs, msg.LegacyRetryUntil, want)
 		}
 	}
 }
 
-// The server retries a failure only when the retry starts before RetryUntil,
-// and dead-letters it otherwise. A task without RetryUntil retries as before.
+// The server retries a failure only when the retry can start before the
+// deadline, counting the forwarder's interval (50ms here), and dead-letters it
+// otherwise. A task enqueued before the upgrade carries the deadline in unix
+// seconds and is held to it too. A task without one retries as before.
 func TestServer_RetryUntilBoundsRetry(t *testing.T) {
 	client := testutil.NewRedis(t)
 	ctx := context.Background()
 	r := rdb.NewRDB(client, base.DefaultKeys)
 	now := time.Now()
-	for id, until := range map[string]int64{
-		"fits":      now.Add(time.Hour).Unix(),       // a 5s retry starts before it
-		"too-late":  now.Add(2 * time.Second).Unix(), // a 5s retry would start after it
-		"unbounded": 0,
+	for id, until := range map[string]struct{ ms, legacy int64 }{
+		"fits":            {ms: now.Add(time.Hour).UnixMilli()},
+		"too-late":        {ms: now.Add(2 * time.Second).UnixMilli()},                     // a 5s retry starts after it
+		"forwarder-late":  {ms: now.Add(5*time.Second + 25*time.Millisecond).UnixMilli()}, // only the forwarder's pass is late
+		"legacy-fits":     {legacy: now.Add(time.Hour).Unix()},
+		"legacy-too-late": {legacy: now.Add(2 * time.Second).Unix()},
+		"unbounded":       {},
 	} {
-		msg := &base.TaskMessage{ID: id, Kind: skipArgs{}.Kind(), Payload: []byte("{}"), Queue: "default", MaxRetry: 5, RetryUntil: until}
+		msg := &base.TaskMessage{ID: id, Kind: skipArgs{}.Kind(), Payload: []byte("{}"), Queue: "default", MaxRetry: 5,
+			RetryUntilMs: until.ms, LegacyRetryUntil: until.legacy}
 		if err := r.Enqueue(ctx, msg); err != nil {
 			t.Fatalf("enqueue %s: %v", id, err)
 		}
@@ -362,12 +368,12 @@ func TestServer_RetryUntilBoundsRetry(t *testing.T) {
 
 	retryKey, archivedKey := base.RetryKey("default"), base.ArchivedKey("default")
 	waitFor(t, 5*time.Second, "every task to fail once", func() bool {
-		return client.ZCard(ctx, retryKey).Val()+client.ZCard(ctx, archivedKey).Val() == 3
+		return client.ZCard(ctx, retryKey).Val()+client.ZCard(ctx, archivedKey).Val() == 6
 	})
-	if got := client.ZRange(ctx, retryKey, 0, -1).Val(); !slices.Equal(slices.Sorted(slices.Values(got)), []string{"fits", "unbounded"}) {
-		t.Errorf("retrying = %v, want [fits unbounded]", got)
+	if got := slices.Sorted(slices.Values(client.ZRange(ctx, retryKey, 0, -1).Val())); !slices.Equal(got, []string{"fits", "legacy-fits", "unbounded"}) {
+		t.Errorf("retrying = %v, want [fits legacy-fits unbounded]", got)
 	}
-	if got := client.ZRange(ctx, archivedKey, 0, -1).Val(); !slices.Equal(got, []string{"too-late"}) {
-		t.Errorf("dead-lettered = %v, want [too-late]", got)
+	if got := slices.Sorted(slices.Values(client.ZRange(ctx, archivedKey, 0, -1).Val())); !slices.Equal(got, []string{"forwarder-late", "legacy-too-late", "too-late"}) {
+		t.Errorf("dead-lettered = %v, want [forwarder-late legacy-too-late too-late]", got)
 	}
 }

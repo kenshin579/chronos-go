@@ -75,32 +75,32 @@ func TestRegister_AcceptsScheduleOptions(t *testing.T) {
 	}
 }
 
-// Trigger IDs are unix seconds, so an interval must be whole seconds; it is no
-// longer truncated (1500ms used to run every 1s).
-func TestRegisterInterval_RequiresWholeSeconds(t *testing.T) {
+// Trigger IDs are unix milliseconds, so an interval must be whole
+// milliseconds and at least minInterval; it is never truncated or rounded.
+func TestRegisterInterval_RequiresWholeMilliseconds(t *testing.T) {
 	s := NewScheduler(testutil.NewRedis(t), SchedulerConfig{})
-	for _, d := range []time.Duration{1500 * time.Millisecond, 1100 * time.Millisecond, 90*time.Second + time.Millisecond} {
+	for _, d := range []time.Duration{0, -time.Second, minInterval - time.Millisecond, 100*time.Millisecond + 500*time.Microsecond, 90*time.Second + 500*time.Microsecond} {
 		if err := RegisterInterval(s, d, tickArgs{}); err == nil {
 			t.Errorf("RegisterInterval(%v): want an error", d)
 		}
 	}
-	for _, d := range []time.Duration{time.Second, 2 * time.Second, 90 * time.Second} {
+	for _, d := range []time.Duration{minInterval, 250 * time.Millisecond, 1100 * time.Millisecond, 1500 * time.Millisecond, time.Second, 90*time.Second + time.Millisecond} {
 		if err := RegisterInterval(s, d, tickArgs{}); err != nil {
 			t.Errorf("RegisterInterval(%v): %v", d, err)
 		}
 	}
 }
 
-// An @every spec in RegisterCron follows RegisterInterval's rules; it used to
-// slip past the 1s minimum and run every 1s.
+// An @every spec in RegisterCron follows RegisterInterval's rules; cron's own
+// @every would have rounded a sub-second period up to 1s.
 func TestRegisterCron_EveryFollowsIntervalRules(t *testing.T) {
 	s := NewScheduler(testutil.NewRedis(t), SchedulerConfig{})
-	for _, spec := range []string{"@every 500ms", "@every 1500ms", "@every 1.5s", "CRON_TZ=UTC @every 500ms"} {
+	for _, spec := range []string{"@every 10ms", "@every 100500us", "CRON_TZ=UTC @every 49ms"} {
 		if err := RegisterCron(s, spec, tickArgs{}); err == nil {
 			t.Errorf("RegisterCron(%q): want an error", spec)
 		}
 	}
-	for _, spec := range []string{"@every 1s", "@every 2m", "CRON_TZ=UTC @every 30s", "0 3 * * *", "@hourly"} {
+	for _, spec := range []string{"@every 500ms", "@every 1500ms", "@every 1.5s", "CRON_TZ=UTC @every 250ms", "@every 1s", "@every 2m", "0 3 * * *", "@hourly"} {
 		if err := RegisterCron(s, spec, tickArgs{}); err != nil {
 			t.Errorf("RegisterCron(%q): %v", spec, err)
 		}

@@ -156,21 +156,28 @@ func TestCompat_EnqueueUniqueDedup(t *testing.T) {
 	}
 }
 
-func TestCompat_RegisterScheduledJob_RejectsSubSecond(t *testing.T) {
+// The core decides which intervals a job may use: sub-second and
+// non-whole-second ones are accepted (a 1100ms job runs every 1100ms, where it
+// once ran every 1s), and one below the core's floor is rejected.
+func TestCompat_RegisterScheduledJob_FollowsCoreFloor(t *testing.T) {
 	js := New(newRedis(t), []string{"q0"})
-	if _, err := js.RegisterScheduledJob("x", 500*time.Millisecond, func(context.Context) error { return nil }); err == nil {
-		t.Error("interval < 1s must be rejected")
+	noop := func(context.Context) error { return nil }
+	for _, d := range []time.Duration{500 * time.Millisecond, 1100 * time.Millisecond} {
+		if _, err := js.RegisterScheduledJob(d.String(), d, noop); err != nil {
+			t.Errorf("%v: %v", d, err)
+		}
+	}
+	if _, err := js.RegisterScheduledJob("x", 10*time.Millisecond, noop); err == nil {
+		t.Error("an interval below the core's floor must be rejected")
 	}
 }
 
-// operator-review rejects an interval that is not whole seconds (a 1100ms job
-// had been running every 1s). The core now does too, and a rejected
-// registration must leave the task name free for a corrected one.
-func TestCompat_RegisterScheduledJob_RejectsFractionalSeconds(t *testing.T) {
+// A rejected registration must leave the task name free for a corrected one.
+func TestCompat_RegisterScheduledJob_RejectionFreesName(t *testing.T) {
 	js := New(newRedis(t), []string{"q0"})
 	noop := func(context.Context) error { return nil }
-	if _, err := js.RegisterScheduledJob("tick", 1100*time.Millisecond, noop); err == nil {
-		t.Fatal("a 1100ms interval must be rejected")
+	if _, err := js.RegisterScheduledJob("tick", 10*time.Millisecond, noop); err == nil {
+		t.Fatal("a 10ms interval must be rejected")
 	}
 	if _, err := js.RegisterScheduledJob("tick", time.Second, noop); err != nil {
 		t.Errorf("re-registering the name after a rejection: %v", err)

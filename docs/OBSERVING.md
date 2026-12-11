@@ -127,7 +127,7 @@ go run ./cmd/chronos --db 15 task rm  default <task-id>    # 삭제
 
 ```bash
 redis-cli -n 15 GET chronos:leader              # 현재 리더 인스턴스 ID
-redis-cli -n 15 KEYS 'chronos:sched:*:last'     # 스케줄별 마지막 실행 시각
+redis-cli -n 15 KEYS 'chronos:sched:*:last-ms'  # 스케줄별 마지막 트리거 시각(unix 밀리초)
 redis-cli -n 15 KEYS 'chronos:{default}:pdedup:*'  # 트리거별 결정적 dedup 키
 ```
 

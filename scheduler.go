@@ -47,6 +47,15 @@ type scheduleEntry struct {
 	// skipIfRunning skips a trigger while the previous trigger's task is
 	// unfinished (WithSkipIfStillRunning).
 	skipIfRunning bool
+
+	// The leader's view of the schedule's lastFired during one term, touched
+	// only by the run goroutine (see fireDue): last is the trigger it last
+	// fired, known whether last is valid this term, saved the value last
+	// written to Redis and savedAt when.
+	last    time.Time
+	known   bool
+	saved   time.Time
+	savedAt time.Time
 }
 
 // Scheduler registers periodic jobs and, on whichever instance is elected
@@ -61,8 +70,12 @@ type Scheduler struct {
 
 	entries  []*scheduleEntry
 	isLeader atomic.Bool
-	wg       sync.WaitGroup
-	cancel   context.CancelFunc
+	// leaseUntil is the earliest the leadership lock can expire: the start of
+	// the last successful acquire or renew plus LeaderTTL. Touched only by the
+	// run goroutine.
+	leaseUntil time.Time
+	wg         sync.WaitGroup
+	cancel     context.CancelFunc
 }
 
 // NewScheduler returns a Scheduler backed by the given Redis client.
@@ -115,16 +128,23 @@ func (s *Scheduler) register(spec string, sched cronSchedule, kind string, paylo
 	return nil
 }
 
-// validateInterval checks an interval schedule's period: at least 1s, since a
-// sub-second schedule cannot survive leader failover, and whole seconds, since
-// triggers are tracked in unix seconds (1500ms would run every 1s). The error
-// has no "chronos:" prefix; callers add one with their context.
+// minInterval is the shortest period an interval schedule accepts. Measured
+// with the real scheduler (README, "Sub-second schedules"), ten 50ms schedules
+// due at once lost no trigger in 10 minutes on macOS or on Linux, while 20ms
+// and below lost some. Below it, a leader that stalls for longer than a period
+// merges the triggers in between into one.
+const minInterval = 50 * time.Millisecond
+
+// validateInterval checks an interval schedule's period: at least minInterval,
+// and a whole number of milliseconds, since triggers are tracked in unix
+// milliseconds. The error has no "chronos:" prefix; callers add one with their
+// context.
 func validateInterval(d time.Duration) error {
-	if d < time.Second {
-		return errors.New("interval must be >= 1s (sub-second schedules cannot survive leader failover)")
+	if d < minInterval {
+		return fmt.Errorf("interval must be >= %v, got %v", minInterval, d)
 	}
-	if d%time.Second != 0 {
-		return fmt.Errorf("interval must be a whole number of seconds, got %v (triggers are tracked in whole seconds)", d)
+	if d%time.Millisecond != 0 {
+		return fmt.Errorf("interval must be a whole number of milliseconds, got %v (triggers are tracked in milliseconds)", d)
 	}
 	return nil
 }
@@ -153,11 +173,13 @@ func everyInterval(spec string) (time.Duration, bool) {
 }
 
 // RegisterInterval registers args to be enqueued every interval. The interval
-// must be at least 1s and a whole number of seconds (1500ms is rejected).
+// must be at least 50ms and a whole number of milliseconds. Triggers fall on a
+// grid that starts at a whole second, so a 250ms schedule fires at .000, .250,
+// .500 and .750 of each second.
 // WithTaskID, WithUnique, WithProcessIn and WithProcessAt are rejected: a
 // schedule owns its task IDs and enqueues each trigger at its trigger time.
 // Register all schedules before calling Start (registration is not concurrency-
-// safe with the running tick loop).
+// safe with the running check loop).
 func RegisterInterval[T TaskArgs](s *Scheduler, interval time.Duration, args T, opts ...Option) error {
 	if err := validateInterval(interval); err != nil {
 		return fmt.Errorf("chronos: %w", err)
@@ -167,7 +189,7 @@ func RegisterInterval[T TaskArgs](s *Scheduler, interval time.Duration, args T, 
 		return err
 	}
 	var zero T
-	return s.register("@every "+interval.String(), cron.Every(interval), zero.Kind(), payload, opts)
+	return s.register("@every "+interval.String(), every{interval}, zero.Kind(), payload, opts)
 }
 
 // RegisterCron registers args to be enqueued on a standard 5-field cron spec.
@@ -182,6 +204,9 @@ func RegisterCron[T TaskArgs](s *Scheduler, spec string, args T, opts ...Option)
 		if err := validateInterval(d); err != nil {
 			return fmt.Errorf("chronos: invalid cron spec %q: %w", spec, err)
 		}
+		// cron's own @every rounds a sub-second period up to 1s; RegisterInterval's
+		// schedule keeps it. A zone prefix has no effect on an interval.
+		sched = every{d}
 	}
 	// robfig/cron defaults SpecSchedule.Location to time.Local for a spec without a
 	// CRON_TZ=/TZ= prefix, and SpecSchedule.Next evaluates in that Location — so
@@ -201,7 +226,7 @@ func RegisterCron[T TaskArgs](s *Scheduler, spec string, args T, opts ...Option)
 	return s.register(spec, sched, zero.Kind(), payload, opts)
 }
 
-// Start launches leader election and the tick loop. Safe to call on every
+// Start launches leader election and the check loop. Safe to call on every
 // instance; only the leader enqueues. Register all schedules before Start.
 //
 // For correct cross-instance behavior, every instance must register the same
@@ -260,25 +285,16 @@ func (s *Scheduler) pruneRegistry(ctx context.Context) {
 	}
 }
 
-// tickOffset places the leader's tick this long after each whole second.
-// Triggers fall on whole seconds, so a tick just after one has about 0.9s of
-// slack before a delayed tick would cross two boundaries at once — a gap that
-// MisfireSkip resolves by dropping triggers. An unaligned ticker's phase was
-// set by the moment Start ran; landing just before a second, a few ms of delay
-// (the renewal work below shares the loop) dropped two 1s triggers in a row.
-// The offset also keeps the tick clear of small clock skew between instances.
-const tickOffset = 100 * time.Millisecond
+// maxCheckWait is the longest the leader waits between checks: how late it
+// notices a schedule after taking over, or retries a trigger whose enqueue
+// failed.
+const maxCheckWait = time.Second
 
-// nextTick returns the first whole second + tickOffset strictly after now.
-func nextTick(now time.Time) time.Time {
-	t := now.Truncate(time.Second).Add(tickOffset)
-	if !t.After(now) {
-		t = t.Add(time.Second)
-	}
-	return t
-}
+// lastFiredSaveEvery is how often, at most, the leader writes a schedule's
+// lastFired back to Redis. A new leader reads a value about this old at most.
+const lastFiredSaveEvery = time.Second
 
-// run drives leadership renewal and, while leader, the tick loop.
+// run drives leadership renewal and, while leader, the check loop.
 func (s *Scheduler) run(ctx context.Context) {
 	defer s.wg.Done()
 
@@ -290,23 +306,25 @@ func (s *Scheduler) run(ctx context.Context) {
 	}
 	renew := time.NewTicker(renewEvery)
 	defer renew.Stop()
-	// A timer re-armed each round, not a ticker: it keeps the tick at
-	// tickOffset past the second whatever moment this loop started at.
-	tick := time.NewTimer(time.Until(nextTick(time.Now())))
-	defer tick.Stop()
 
 	sub := s.rdb.SubscribeResign(ctx)
 	defer sub.Close()
 	resign := sub.Channel()
 
 	s.tryElect(ctx) // attempt leadership immediately
+	// A timer re-armed after each check for the earliest next trigger, so a
+	// trigger is enqueued as soon as it is due. The first check is now.
+	check := time.NewTimer(0)
+	defer check.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-renew.C:
-			s.tryElect(ctx)
+			if s.tryElect(ctx) {
+				check.Reset(0)
+			}
 			// Registry heartbeat: refresh last_seen so inspectors can tell
 			// live schedules from stale leftovers. Best-effort.
 			if err := s.rdb.TouchSchedules(ctx, s.scheduleIDs()); err != nil && ctx.Err() == nil {
@@ -318,48 +336,98 @@ func (s *Scheduler) run(ctx context.Context) {
 			s.pruneRegistry(ctx)
 		case <-resign:
 			// A leader resigned; try to take over right away.
-			s.tryElect(ctx)
-		case <-tick.C:
-			if s.isLeader.Load() {
-				s.fireDue(ctx)
+			if s.tryElect(ctx) {
+				check.Reset(0)
 			}
-			tick.Reset(time.Until(nextTick(time.Now())))
+		case <-check.C:
+			check.Reset(s.check(ctx))
 		}
 	}
 }
 
-// tryElect acquires or renews leadership. It is a no-op once the scheduler is
-// shutting down, so it cannot re-acquire the lock this instance just resigned
-// (which would strand leadership on a dying instance until TTL expiry).
-func (s *Scheduler) tryElect(ctx context.Context) {
+// tryElect acquires or renews leadership and reports whether this call began
+// a new term. A renewal that starts after the previous lease could have
+// expired begins one too: another instance may have led in between, so the
+// lastFired this one holds in memory is dropped and read again.
+//
+// It is a no-op once the scheduler is shutting down, so it cannot re-acquire
+// the lock this instance just resigned (which would strand leadership on a
+// dying instance until TTL expiry).
+func (s *Scheduler) tryElect(ctx context.Context) (newTerm bool) {
 	if ctx.Err() != nil {
-		return
+		return false
 	}
+	start := time.Now()
 	ok, err := s.rdb.AcquireOrRenewLeadership(ctx, s.instance, s.cfg.LeaderTTL)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.logger.Error("chronos: leadership renew failed", "error", err)
 		}
-		return
+		return false
 	}
-	if ok && !s.isLeader.Swap(true) {
-		s.logger.Info("chronos: became scheduler leader", "instance", s.instance)
-	} else if !ok {
+	if !ok {
 		s.isLeader.Store(false)
+		return false
 	}
+	newTerm = !s.isLeader.Load() || !start.Before(s.leaseUntil)
+	s.leaseUntil = start.Add(s.cfg.LeaderTTL)
+	if newTerm {
+		for _, e := range s.entries {
+			e.known = false
+		}
+		if !s.isLeader.Swap(true) {
+			s.logger.Info("chronos: became scheduler leader", "instance", s.instance)
+		}
+	}
+	return newTerm
 }
 
-// fireDue enqueues all due triggers for every entry, applying the misfire policy.
-func (s *Scheduler) fireDue(ctx context.Context) {
+// holdsLease reports whether this instance is the leader and its lock cannot
+// have expired yet.
+func (s *Scheduler) holdsLease() bool {
+	return s.isLeader.Load() && time.Now().Before(s.leaseUntil)
+}
+
+// check fires what is due if this instance leads, and returns how long to wait
+// before the next check. A leader whose lease may have run out (a renewal held
+// up, or the process paused) renews before firing, so it never fires on a
+// term that has already passed to another instance.
+func (s *Scheduler) check(ctx context.Context) time.Duration {
+	if !s.isLeader.Load() {
+		return maxCheckWait
+	}
+	if !s.holdsLease() {
+		s.tryElect(ctx)
+		if !s.holdsLease() {
+			return maxCheckWait
+		}
+	}
+	wake := s.fireDue(ctx)
+	return min(max(time.Until(wake), 0), maxCheckWait)
+}
+
+// fireDue enqueues every entry's due trigger, applying the misfire policy, and
+// returns the earliest next trigger among them, at most maxCheckWait away.
+//
+// lastFired is read from Redis once per leadership term and then kept in
+// memory, and written back at most once per lastFiredSaveEvery, so a trigger
+// costs one round trip (its enqueue) however short the period. A new leader
+// may read a value up to a second old and recompute triggers the previous
+// leader already fired; their dedup keys, which live 10×LeaderTTL, stop them
+// from being enqueued twice.
+func (s *Scheduler) fireDue(ctx context.Context) time.Time {
 	now := time.Now().In(s.cfg.Location)
+	wake := now.Add(maxCheckWait)
 	for _, e := range s.entries {
-		last := s.lastFiredOrInit(ctx, e, now)
-		fires, newLast := computeFires(e.schedule, last, now, e.misfire)
+		if !s.loadLastFired(ctx, e, now) {
+			continue // read failed: retried at the next check
+		}
+		fires, newLast := computeFires(e.schedule, e.last, now, e.misfire)
 
 		// If a real (non-duplicate) enqueue error occurs, do NOT advance
-		// lastFired: leaving it put lets the next tick retry the trigger instead
-		// of silently losing it. A duplicate means it was already enqueued
-		// (by this or another leader), so advancing past it is correct.
+		// lastFired: leaving it put lets the next check retry the trigger
+		// instead of silently losing it. A duplicate means it was already
+		// enqueued (by this or another leader), so advancing past it is correct.
 		failed := false
 		for _, trigger := range fires {
 			err := s.enqueueTrigger(ctx, e, trigger)
@@ -368,7 +436,7 @@ func (s *Scheduler) fireDue(ctx context.Context) {
 			}
 			// Skipped on purpose (WithSkipIfStillRunning): handled like a
 			// duplicate, so lastFired advances past it. Debug, because a long
-			// run of a short-period job skips on every tick.
+			// run of a short-period job skips on every check.
 			if errors.Is(err, rdb.ErrPreviousUnfinished) {
 				s.logger.Debug("chronos: trigger skipped; previous run unfinished",
 					"schedule", e.id, "trigger", trigger)
@@ -382,33 +450,62 @@ func (s *Scheduler) fireDue(ctx context.Context) {
 		if failed {
 			continue
 		}
-		if !newLast.Equal(last) {
-			if err := s.rdb.SetLastFired(ctx, e.id, newLast); err != nil && ctx.Err() == nil {
-				s.logger.Error("chronos: set lastFired failed", "schedule", e.id, "error", err)
-			}
+		e.last = newLast
+		s.saveLastFired(ctx, e, now)
+		if next := e.schedule.Next(e.last); !next.IsZero() && next.Before(wake) {
+			wake = next
 		}
 	}
+	return wake
 }
 
-// lastFiredOrInit returns the persisted lastFired for an entry. The first time a
-// schedule is ever seen it baselines at now (so there is no immediate catch-up
-// fire) AND persists that baseline — otherwise every tick would re-initialize to
-// now, making the next trigger perpetually in the future so the job never fires.
-func (s *Scheduler) lastFiredOrInit(ctx context.Context, e *scheduleEntry, now time.Time) time.Time {
+// loadLastFired makes e.last valid for this term, reading it from Redis the
+// first time. A schedule that has never fired starts from its baseline, which
+// is persisted at once so that a later leader does not move it. It reports
+// false if the read failed.
+func (s *Scheduler) loadLastFired(ctx context.Context, e *scheduleEntry, now time.Time) bool {
+	if e.known {
+		return true
+	}
 	last, ok, err := s.rdb.GetLastFired(ctx, e.id)
-	if err == nil && ok {
-		return last
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.Error("chronos: get lastFired failed", "schedule", e.id, "error", err)
+		}
+		return false
 	}
-	if err := s.rdb.SetLastFired(ctx, e.id, now); err != nil && ctx.Err() == nil {
-		s.logger.Error("chronos: init lastFired failed", "schedule", e.id, "error", err)
+	e.known, e.savedAt = true, time.Time{}
+	if ok {
+		e.last, e.saved = last, last
+		return true
 	}
-	return now
+	e.last, e.saved = baseline(e.schedule, now), time.Time{}
+	s.saveLastFired(ctx, e, now)
+	return true
+}
+
+// saveLastFired writes e.last to Redis if it changed, at most once per
+// lastFiredSaveEvery. A failed write is retried at the next check.
+func (s *Scheduler) saveLastFired(ctx context.Context, e *scheduleEntry, now time.Time) {
+	if e.last.Equal(e.saved) {
+		return
+	}
+	if since := now.Sub(e.savedAt); since >= 0 && since < lastFiredSaveEvery {
+		return // a clock stepped back (since < 0) saves at once
+	}
+	if err := s.rdb.SetLastFired(ctx, e.id, e.last); err != nil {
+		if ctx.Err() == nil {
+			s.logger.Error("chronos: set lastFired failed", "schedule", e.id, "error", err)
+		}
+		return
+	}
+	e.saved, e.savedAt = e.last, now
 }
 
 // enqueueTrigger enqueues one trigger with a deterministic dedup key so the same
 // (schedule, trigger-time) is enqueued at most once cluster-wide.
 func (s *Scheduler) enqueueTrigger(ctx context.Context, e *scheduleEntry, trigger time.Time) error {
-	triggerID := fmt.Sprintf("%s:%d", e.id, trigger.Unix())
+	triggerID := fmt.Sprintf("%s:%d", e.id, trigger.UnixMilli())
 	msg := &base.TaskMessage{
 		ID: triggerID, Kind: e.kind, Payload: e.payload, Queue: e.queue,
 		MaxRetry: e.maxRetry, NoArchive: e.noArch,
@@ -421,7 +518,7 @@ func (s *Scheduler) enqueueTrigger(ctx context.Context, e *scheduleEntry, trigge
 	}
 	// A retry must start before the next trigger: past it, the run is
 	// dead-lettered so it cannot hold that trigger off (see server retry).
-	msg.RetryUntil = e.schedule.Next(trigger).Unix()
+	msg.RetryUntilMs = e.schedule.Next(trigger).UnixMilli()
 	return s.rdb.EnqueuePeriodicExclusive(ctx, msg, triggerID, e.id, dedupTTL)
 }
 

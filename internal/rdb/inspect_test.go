@@ -217,17 +217,21 @@ func TestGroupMemberIDs_AndLeaderAndSchedules(t *testing.T) {
 		t.Errorf("leader = %q, want inst-1", leader)
 	}
 
-	client.Set(ctx, base.ScheduleLastFiredKey("job-a"), 1700000000, 0)
-	client.Set(ctx, base.ScheduleLastFiredKey("job-b"), 1700000100, 0)
+	client.Set(ctx, base.ScheduleLastFiredKey("job-a"), 1700000000250, 0)
+	client.Set(ctx, base.ScheduleLastFiredKey("job-b"), 1700000100000, 0)
+	// Legacy keys (unix seconds) a leader has not migrated yet: job-c has
+	// only one; job-b has both, and the new key wins.
+	client.Set(ctx, base.LegacyScheduleLastFiredKey("job-b"), 1600000000, 0)
+	client.Set(ctx, base.LegacyScheduleLastFiredKey("job-c"), 1700000200, 0)
 	scheds, err := r.ScanSchedules(ctx)
-	if err != nil || len(scheds) != 2 {
-		t.Fatalf("schedules = %v err=%v, want 2", scheds, err)
+	if err != nil || len(scheds) != 3 {
+		t.Fatalf("schedules = %v err=%v, want 3", scheds, err)
 	}
 	found := map[string]int64{}
 	for _, s := range scheds {
-		found[s.ID] = s.LastFired
+		found[s.ID] = s.LastFiredMs
 	}
-	if found["job-a"] != 1700000000 || found["job-b"] != 1700000100 {
+	if found["job-a"] != 1700000000250 || found["job-b"] != 1700000100000 || found["job-c"] != 1700000200000 {
 		t.Errorf("schedules wrong: %v", found)
 	}
 }

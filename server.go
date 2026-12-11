@@ -539,8 +539,10 @@ func (s *Server) process(ctx context.Context, qname, streamID string, msg *base.
 	retryAt := time.Now().Add(s.cfg.RetryDelayFunc(retried, err))
 	// A run of a WithSkipIfStillRunning schedule retries only before its next
 	// trigger. Past it, waiting in retry would skip that trigger, so dead-letter
-	// now and let the trigger run instead.
-	if msg.RetryUntil > 0 && !retryAt.Before(time.Unix(msg.RetryUntil, 0)) {
+	// now and let the trigger run instead. The forwarder moves a due retry
+	// into the stream on its next pass, up to ForwardInterval after retryAt,
+	// so that is the latest the retry can start.
+	if deadline := msg.RetryDeadline(); !deadline.IsZero() && !retryAt.Add(s.cfg.ForwardInterval).Before(deadline) {
 		s.logger.Debug("chronos: retry would pass the schedule's next trigger; dead-lettering",
 			"kind", msg.Kind, "id", msg.ID, "retry_at", retryAt)
 		s.deadLetter(opCtx, qname, streamID, msg, err)
