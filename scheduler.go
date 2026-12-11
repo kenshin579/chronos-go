@@ -128,10 +128,11 @@ func (s *Scheduler) register(spec string, sched cronSchedule, kind string, paylo
 	return nil
 }
 
-// minInterval is the shortest period an interval schedule accepts: the
-// shortest at which the leader was measured to lose no trigger, with ten such
-// schedules due at once, on macOS and on Linux. Below it, a leader that stalls
-// for longer than a period merges the triggers in between into one.
+// minInterval is the shortest period an interval schedule accepts. Measured
+// with the real scheduler (README, "Sub-second schedules"), ten 50ms schedules
+// due at once lost no trigger in 10 minutes on macOS or on Linux, while 20ms
+// and below lost some. Below it, a leader that stalls for longer than a period
+// merges the triggers in between into one.
 const minInterval = 50 * time.Millisecond
 
 // validateInterval checks an interval schedule's period: at least minInterval,
@@ -178,7 +179,7 @@ func everyInterval(spec string) (time.Duration, bool) {
 // WithTaskID, WithUnique, WithProcessIn and WithProcessAt are rejected: a
 // schedule owns its task IDs and enqueues each trigger at its trigger time.
 // Register all schedules before calling Start (registration is not concurrency-
-// safe with the running tick loop).
+// safe with the running check loop).
 func RegisterInterval[T TaskArgs](s *Scheduler, interval time.Duration, args T, opts ...Option) error {
 	if err := validateInterval(interval); err != nil {
 		return fmt.Errorf("chronos: %w", err)
@@ -225,7 +226,7 @@ func RegisterCron[T TaskArgs](s *Scheduler, spec string, args T, opts ...Option)
 	return s.register(spec, sched, zero.Kind(), payload, opts)
 }
 
-// Start launches leader election and the tick loop. Safe to call on every
+// Start launches leader election and the check loop. Safe to call on every
 // instance; only the leader enqueues. Register all schedules before Start.
 //
 // For correct cross-instance behavior, every instance must register the same

@@ -360,13 +360,32 @@ A sub-second job is an ordinary schedule: every trigger enqueues one task,
 and `WithSkipIfStillRunning`, the misfire policy and the Inspector work as
 they do for a 1-minute job.
 
-50ms is the shortest period at which the leader lost no trigger when measured
-with ten such jobs due at the same instant, on macOS and on Linux. Below it, a
-leader that stalls for longer than a period (the OS waking it late, a slow
-Redis reply) merges the triggers in between into one. Shorter periods are
-rejected for that reason, not for their cost.
+The 50ms floor is measured. At 50ms the leader lost no trigger with ten such
+jobs due at the same instant, on macOS and on Linux, while an earlier probe
+lost some at 20ms and below. Under the floor, a leader that stalls for longer
+than a period (the OS waking it late, a slow Redis reply) merges the triggers
+in between into one. Shorter periods are rejected for that reason, not for
+their cost.
 
-MEASUREMENTS
+Each run below drove the real scheduler for 10 minutes. The delay runs from a
+trigger to its task reaching the stream (the stream entry's time):
+
+| Run | Triggers | Missed | p50 | p99 | Max |
+|---|---|---|---|---|---|
+| macOS, 50ms × 1 job | 12,000 | 0 | 1ms | 3ms | 27ms |
+| macOS, 50ms × 10 jobs | 120,000 | 0 | 5ms | 18ms | 49ms |
+| macOS, 100ms × 1 job | 6,000 | 0 | 2ms | 4ms | 22ms |
+| macOS, 100ms × 10 jobs | 60,000 | 0 | 6ms | 20ms | 50ms |
+| Linux, 50ms × 1 job | 12,000 | 0 | 1ms | 7ms | 25ms |
+| Linux, 50ms × 10 jobs | 120,000 | 0 | 3ms | 9ms | 35ms |
+| Linux, 100ms × 1 job | 6,000 | 0 | 3ms | 5ms | 29ms |
+| Linux, 100ms × 10 jobs | 60,010 | 0 | 3ms | 8ms | 30ms |
+
+macOS is an Apple M4 Pro laptop with Redis 8.10 on the same machine; Linux is
+a Docker Desktop container with Redis 7 in the same container. Both are
+noisier than a dedicated server. Ten jobs due at once are enqueued one after
+another, so the last of them waits for the other nine; at 50ms its worst delay
+came close to a full period.
 
 The cost grows with the trigger rate. Per job, counting the leader's enqueue
 and the worker's dequeue, read, mark and ack, with the default `LeaderTTL`:
