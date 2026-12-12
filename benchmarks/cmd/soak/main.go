@@ -1,6 +1,5 @@
 // Command soak runs a long mixed workload against a local Redis and judges
-// heap / goroutine / Redis-keyspace trends for leaks. See
-// docs/superpowers/specs/2026-07-13-soak-test-design.md.
+// heap / goroutine / Redis-keyspace trends for leaks.
 //
 //	go run ./cmd/soak -duration 1h -rate 200
 //
