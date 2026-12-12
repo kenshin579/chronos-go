@@ -39,5 +39,3 @@ cd benchmarks && go run ./cmd/soak -duration 4h   # before a major release
 - Keep the public API stable (see the Stability section in the README). Breaking
   changes to the core package require a major version and prior discussion.
 - Include tests; `make check` must be green.
-- New features generally follow spec → plan → implementation (see
-  `docs/superpowers/`).

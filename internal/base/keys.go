@@ -6,8 +6,7 @@ package base
 //
 // Two deployments sharing one Redis database must use different prefixes or
 // they collide on the global keys — most damagingly LeaderKey, a single lock
-// that decides which process fires schedules. See the design doc at
-// docs/superpowers/specs/2026-08-02-key-prefix-design.md.
+// that decides which process fires schedules.
 type Keys struct {
 	prefix string
 }
