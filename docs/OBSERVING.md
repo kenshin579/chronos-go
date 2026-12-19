@@ -47,7 +47,8 @@ redis-cli -n 15 MONITOR
 
 `XADD`(큐 투입), `XREADGROUP`(워커 소비), `XACK`(완료), `ZADD`(재시도/지연/보관 예약),
 `SET ... NX PX`(unique 락)가 흐르는 것을 그대로 볼 수 있다. 워커가 놀 때는 큐마다
-`XREAD ... BLOCK 1000`(새 항목 감시, 집지 않음)이 1초에 한 번씩 보인다.
+`XREAD ... BLOCK 1000`(새 항목 감시, 집지 않음)이 1초에 한 번씩 보인다. 이 감시 연결은
+`CLIENT LIST`에 `name=chronos-watch`로 나온다.
 
 ### 2-2. 키 레이아웃 (설계 문서 §3과 대조)
 

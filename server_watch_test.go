@@ -259,6 +259,76 @@ func TestServer_QueueAddedAfterNewServerIsWatched(t *testing.T) {
 	}
 }
 
+// The watchers hold a connection each while the Server is idle. On the
+// caller's pool, 24 queues against PoolSize 4 stalled the caller's own
+// commands (an Enqueue took 14.7s). They use a pool of their own instead.
+func TestServer_WatchersDoNotStarveTheCallersPool(t *testing.T) {
+	seed := testutil.NewRedis(t) // skips without Redis; flushes the test DB
+	small := redis.NewClient(&redis.Options{Addr: seed.(*redis.Client).Options().Addr, DB: testutil.TestDB, PoolSize: 4})
+	defer small.Close()
+	c := NewClient(small)
+	defer c.Close()
+
+	lags := make(chan time.Duration, 4)
+	mux := NewMux()
+	AddHandler(mux, func(_ context.Context, task *Task[watchPingArgs]) error {
+		lags <- time.Since(time.Unix(0, task.Args.Sent))
+		return nil
+	})
+	queues := map[string]int{}
+	for i := range 24 {
+		queues["q"+strconv.Itoa(i)] = 1
+	}
+	srv := NewServer(small, ServerConfig{Queues: queues, Concurrency: 2})
+	if err := srv.Start(t.Context(), mux); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+	time.Sleep(300 * time.Millisecond) // idle: every watcher is in a blocking read
+
+	start := time.Now()
+	if _, err := Enqueue(t.Context(), c, watchPingArgs{Sent: time.Now().UnixNano()}, WithQueue("q7")); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Errorf("Enqueue on the Server's client took %v while the Server was idle, want a normal round trip", d)
+	}
+	select {
+	case lag := <-lags:
+		if lag > 500*time.Millisecond {
+			t.Errorf("task picked up after %v, want at once", lag)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("task was not picked up")
+	}
+}
+
+// The watchers' pool is the Server's own: one connection per queue while
+// idle, named for CLIENT LIST, and closed by Shutdown.
+func TestServer_WatchersUseTheirOwnConnections(t *testing.T) {
+	client := testutil.NewRedis(t)
+	watchConns := func() int {
+		list, err := client.ClientList(context.Background()).Result()
+		if err != nil {
+			t.Fatalf("client list: %v", err)
+		}
+		return strings.Count(list, " name="+watchClientSuffix+" ")
+	}
+
+	srv := NewServer(client, ServerConfig{Queues: map[string]int{"a": 1, "b": 1, "c": 1}, Concurrency: 2})
+	if err := srv.Start(t.Context(), NewMux()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitFor(t, 3*time.Second, "one watcher connection per queue", func() bool { return watchConns() == 3 })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	waitFor(t, 3*time.Second, "watcher connections closed", func() bool { return watchConns() == 0 })
+}
+
 // xreadCalls returns how many XREAD commands the Redis server has run.
 func xreadCalls(t *testing.T, client redis.UniversalClient) int64 {
 	t.Helper()

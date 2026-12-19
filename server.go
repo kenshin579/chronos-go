@@ -282,9 +282,26 @@ func (s *Server) Start(ctx context.Context, mux *Mux) error {
 	s.wg.Add(1)
 	go s.fetchLoop(runCtx)
 
+	watchClient, owned := newWatchClient(s.rdb.Client(), len(names))
+	watch := rdb.NewRDB(watchClient, s.rdb.Keys())
+	var watchers sync.WaitGroup
 	for q, id := range last {
 		s.wg.Add(1)
-		go s.watchQueue(runCtx, q, id)
+		watchers.Add(1)
+		go func() {
+			defer watchers.Done()
+			s.watchQueue(runCtx, watch, q, id)
+		}()
+	}
+	if owned {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			watchers.Wait()
+			if err := watchClient.Close(); err != nil {
+				s.logger.Error("chronos: closing the queue watchers' client failed", "error", err)
+			}
+		}()
 	}
 
 	s.wg.Add(1)

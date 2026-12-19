@@ -164,8 +164,13 @@ lower-weight queue runs only while every higher one is empty.
 
 An idle Server picks up a new task on any of its queues within milliseconds,
 whatever the weights. It runs one watcher per queue for that, and each watcher
-holds a Redis connection while the Server is idle, so keep the client's
-`PoolSize` (go-redis default: 10 per CPU) well above the number of queues.
+holds a Redis connection while the Server is idle. The watchers get a small
+pool of their own, built from your client's options (`*redis.Client` or
+`*redis.ClusterClient`), so they never take a connection from yours; they show
+up in `CLIENT LIST` as `chronos-watch`, and hooks added to your client do not
+see them. With a client type whose options cannot be copied (a `Ring`, a
+custom wrapper) they share your pool: keep its `PoolSize` well above the
+number of queues.
 
 ### Pausing a queue
 
