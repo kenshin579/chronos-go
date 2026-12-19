@@ -143,13 +143,6 @@ func (k Keys) ScheduleLastFiredKey(scheduleID string) string {
 	return k.prefix + ":sched:" + scheduleID + ":last-ms"
 }
 
-// LegacyScheduleLastFiredKey is the key v1.3 and earlier kept a schedule's
-// lastFired in, as unix seconds. It is only read, to carry a schedule's place
-// over to ScheduleLastFiredKey, and deleted. Remove in v1.5.0.
-func (k Keys) LegacyScheduleLastFiredKey(scheduleID string) string {
-	return k.prefix + ":sched:" + scheduleID + ":last"
-}
-
 // The functions below delegate to DefaultKeys. Production code builds keys
 // through RDB's Keys so a namespace is honoured; these exist so the many
 // default-prefix call sites (chiefly tests) keep reading naturally.
@@ -176,7 +169,4 @@ func UniqueKey(qname, suffix string) string    { return DefaultKeys.UniqueKey(qn
 func PeriodicDedupKey(qname, id string) string { return DefaultKeys.PeriodicDedupKey(qname, id) }
 func ScheduleLastFiredKey(scheduleID string) string {
 	return DefaultKeys.ScheduleLastFiredKey(scheduleID)
-}
-func LegacyScheduleLastFiredKey(scheduleID string) string {
-	return DefaultKeys.LegacyScheduleLastFiredKey(scheduleID)
 }

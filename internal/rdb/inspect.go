@@ -108,36 +108,23 @@ type ScheduleFireInfo struct {
 // fired schedules are invisible (they live only in scheduler process memory).
 // The keys carry no hash tag, so on a cluster they spread across slots — scan
 // every master.
-//
-// Until v1.5.0 it also reads the legacy keys (unix seconds) that a leader has
-// not migrated yet, such as a schedule no longer registered anywhere; a
-// schedule with both keys reports the new one.
 func (r *RDB) ScanSchedules(ctx context.Context) ([]ScheduleFireInfo, error) {
-	current, err := r.scanLastFired(ctx, r.keys.ScheduleLastFiredKey("*"), 1)
+	fired, err := r.scanLastFired(ctx, r.keys.ScheduleLastFiredKey("*"))
 	if err != nil {
 		return nil, err
 	}
-	legacy, err := r.scanLastFired(ctx, r.keys.LegacyScheduleLastFiredKey("*"), 1000)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]ScheduleFireInfo, 0, len(current)+len(legacy))
-	for id, ms := range current {
+	out := make([]ScheduleFireInfo, 0, len(fired))
+	for id, ms := range fired {
 		out = append(out, ScheduleFireInfo{ID: id, LastFiredMs: ms})
-	}
-	for id, ms := range legacy {
-		if _, ok := current[id]; !ok {
-			out = append(out, ScheduleFireInfo{ID: id, LastFiredMs: ms})
-		}
 	}
 	return out, nil
 }
 
 // scanLastFired scans the keys matching pattern, a key builder's output for
-// the schedule ID "*", and returns each schedule's value times scale, keyed by
-// schedule ID. Deriving the pattern and trim bounds from the canonical key
-// builder keeps a key-shape change from silently breaking the scan.
-func (r *RDB) scanLastFired(ctx context.Context, pattern string, scale int64) (map[string]int64, error) {
+// the schedule ID "*", and returns each schedule's value keyed by schedule ID.
+// Deriving the pattern and trim bounds from the canonical key builder keeps a
+// key-shape change from silently breaking the scan.
+func (r *RDB) scanLastFired(ctx context.Context, pattern string) (map[string]int64, error) {
 	star := strings.Index(pattern, "*")
 	prefix, suffix := pattern[:star], pattern[star+1:]
 
@@ -160,7 +147,7 @@ func (r *RDB) scanLastFired(ctx context.Context, pattern string, scale int64) (m
 			}
 			id := strings.TrimSuffix(strings.TrimPrefix(key, prefix), suffix)
 			mu.Lock()
-			out[id] = v * scale
+			out[id] = v
 			mu.Unlock()
 		}
 		return iter.Err()

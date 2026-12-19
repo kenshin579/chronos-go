@@ -499,7 +499,7 @@ func TestSearch_RedirectsToTask(t *testing.T) {
 func TestSchedulerPage(t *testing.T) {
 	client := newTestRedis(t)
 	client.Set(context.Background(), "chronos:leader", "inst-9", 0)
-	client.Set(context.Background(), "chronos:sched:jobx:last", 1700000000, 0)
+	client.Set(context.Background(), "chronos:sched:jobx:last-ms", 1700000000000, 0)
 	srv := httptest.NewServer(Handler(chronos.NewInspector(client)))
 	defer srv.Close()
 	body := readBody(t, mustGet(t, srv.URL+"/scheduler"))

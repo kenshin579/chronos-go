@@ -105,10 +105,6 @@ type TaskMessage struct {
 	// WithSkipIfStillRunning schedule's next trigger, so a failing run gives way
 	// to that trigger rather than holding it off through a long backoff.
 	RetryUntilMs int64 `json:"retry_until_ms,omitzero"`
-	// LegacyRetryUntil is RetryUntilMs in unix seconds, as v1.3 and earlier
-	// wrote it. It is only read, for tasks enqueued before an upgrade. Remove
-	// in v1.5.0.
-	LegacyRetryUntil int64 `json:"retry_until,omitzero"`
 
 	// Chain holds this task's pending successors: Chain[0] is enqueued when
 	// this task succeeds, carrying Chain[1:] as its own tail. Empty for tasks
@@ -162,15 +158,11 @@ type TaskMessage struct {
 	GroupCallbackChain []ChainLink `json:"group_cb_chain,omitempty"`
 }
 
-// RetryDeadline returns the time a retry must start before, or the zero time
-// if the task has none. It reads RetryUntilMs, or LegacyRetryUntil for a task
-// enqueued before the upgrade to milliseconds.
+// RetryDeadline returns the time a retry must start before (RetryUntilMs), or
+// the zero time if the task has none.
 func (m *TaskMessage) RetryDeadline() time.Time {
-	switch {
-	case m.RetryUntilMs > 0:
+	if m.RetryUntilMs > 0 {
 		return time.UnixMilli(m.RetryUntilMs)
-	case m.LegacyRetryUntil > 0:
-		return time.Unix(m.LegacyRetryUntil, 0)
 	}
 	return time.Time{}
 }
