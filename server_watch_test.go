@@ -11,6 +11,8 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/kenshin579/chronos-go/internal/base"
+	"github.com/kenshin579/chronos-go/internal/rdb"
 	"github.com/kenshin579/chronos-go/internal/testutil"
 )
 
@@ -154,6 +156,106 @@ func TestServer_WatchersStayQuietWhileBusy(t *testing.T) {
 	// each switch to idle plus one per watcher per second.
 	if n := xreadCalls(t, client) - before; n > 60 {
 		t.Fatalf("watchers sent %d XREADs while the Server was busy with %d tasks, want only a few", n, prefill+produced)
+	}
+}
+
+type watchNoiseArgs struct{}
+
+func (watchNoiseArgs) Kind() string { return "test:watch-noise" }
+
+// A resumed queue's backlog arrived while it was paused, so its watcher has
+// already read past it and only a full sweep reads it. Wake-ups that find
+// nothing (here: enqueues into a queue that is still paused) must not keep
+// postponing that sweep.
+func TestServer_ResumedBacklogIsPickedUpWhileOtherWakeUpsFindNothing(t *testing.T) {
+	client := testutil.NewRedis(t)
+	c := NewClient(client)
+	defer c.Close()
+	ctx := t.Context()
+	r := rdb.NewRDB(client, base.DefaultKeys)
+
+	var done atomic.Int32
+	mux := NewMux()
+	AddHandler(mux, func(_ context.Context, _ *Task[watchBusyArgs]) error { done.Add(1); return nil })
+	AddHandler(mux, func(_ context.Context, _ *Task[watchNoiseArgs]) error { return nil })
+
+	for _, q := range []string{"x", "y"} {
+		if err := r.PauseQueue(ctx, q); err != nil {
+			t.Fatalf("pause %s: %v", q, err)
+		}
+	}
+	srv := NewServer(client, ServerConfig{Queues: map[string]int{"x": 1, "y": 1}, Concurrency: 2})
+	if err := srv.Start(ctx, mux); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+	time.Sleep(pauseCheckInterval + 500*time.Millisecond) // the Server has seen both pauses
+
+	for i := 0; i < 3; i++ {
+		if _, err := Enqueue(ctx, c, watchBusyArgs{}, WithQueue("x")); err != nil {
+			t.Fatalf("enqueue x: %v", err)
+		}
+	}
+	// y stays paused and gets an enqueue every 300ms: each one wakes the
+	// Server, and each wake-up finds nothing to claim.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		tick := time.NewTicker(300 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				if _, err := Enqueue(context.Background(), c, watchNoiseArgs{}, WithQueue("y")); err != nil {
+					t.Errorf("enqueue y: %v", err)
+					return
+				}
+			}
+		}
+	})
+	defer func() { close(stop); wg.Wait() }()
+
+	time.Sleep(500 * time.Millisecond)
+	if err := r.ResumeQueue(ctx, "x"); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	waitFor(t, pauseCheckInterval+idleSweepInterval+time.Second, "x's backlog", func() bool { return done.Load() == 3 })
+}
+
+// The Queues map is shared with the caller. A queue added between NewServer
+// and Start must get a working watcher.
+func TestServer_QueueAddedAfterNewServerIsWatched(t *testing.T) {
+	client := testutil.NewRedis(t)
+	c := NewClient(client)
+	defer c.Close()
+
+	lags := make(chan time.Duration, 4)
+	mux := NewMux()
+	AddHandler(mux, func(_ context.Context, task *Task[watchPingArgs]) error {
+		lags <- time.Since(time.Unix(0, task.Args.Sent))
+		return nil
+	})
+	queues := map[string]int{"default": 1}
+	srv := NewServer(client, ServerConfig{Queues: queues, Concurrency: 2})
+	queues["late"] = 1
+	if err := srv.Start(t.Context(), mux); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+
+	time.Sleep(150 * time.Millisecond) // let the Server go idle
+	if _, err := Enqueue(t.Context(), c, watchPingArgs{Sent: time.Now().UnixNano()}, WithQueue("late")); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	select {
+	case lag := <-lags:
+		if lag > 300*time.Millisecond {
+			t.Fatalf("task in the late queue picked up after %v, want at once", lag)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("task in the late queue was not picked up")
 	}
 }
 

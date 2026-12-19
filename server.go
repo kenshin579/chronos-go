@@ -22,9 +22,9 @@ import (
 // responsive.
 const watchBlock = 1 * time.Second
 
-// idleSweepInterval is how often an idle fetch loop sweeps every queue even
-// without a wake-up: the safety net for a wake-up a watcher could not deliver
-// (a Redis error), and how a resumed queue's backlog gets picked up.
+// idleSweepInterval is how often an idle fetch loop sweeps every queue,
+// wake-ups or not: the safety net for a wake-up that led nowhere (a watcher's
+// Redis error, a failed read, a resume the loop had not seen yet).
 const idleSweepInterval = time.Second
 
 // pauseCheckInterval bounds how often fetchLoop refreshes the paused-queue
@@ -209,10 +209,6 @@ func newServer(r redis.UniversalClient, cfg ServerConfig, keys base.Keys) *Serve
 	if cfg.JanitorInterval <= 0 {
 		cfg.JanitorInterval = 1 * time.Minute
 	}
-	woken := make(map[string]*atomic.Bool, len(cfg.Queues))
-	for q := range cfg.Queues {
-		woken[q] = new(atomic.Bool)
-	}
 	return &Server{
 		rdb:      rdb.NewRDB(r, keys),
 		cfg:      cfg,
@@ -221,7 +217,6 @@ func newServer(r redis.UniversalClient, cfg ServerConfig, keys base.Keys) *Serve
 		sem:      make(chan struct{}, cfg.Concurrency),
 		gate:     newIdleGate(),
 		wake:     make(chan struct{}, 1),
-		woken:    woken,
 		inflight: make(map[string]inflightEntry),
 	}
 }
@@ -260,21 +255,25 @@ func (s *Server) Start(ctx context.Context, mux *Mux) error {
 	if len(s.cfg.Queues) == 0 {
 		return errors.New("chronos: server requires at least one queue")
 	}
-	for _, q := range s.queueNames() {
+	names := s.queueNames()
+	for _, q := range names {
 		if err := s.rdb.EnsureGroup(ctx, q); err != nil {
 			return err
 		}
 	}
 	// Each watcher starts from its stream's newest entry, read before the fetch
 	// loop's first sweep: that sweep claims anything older, the watcher reports
-	// anything newer.
-	last := make(map[string]string, len(s.cfg.Queues))
-	for _, q := range s.queueNames() {
+	// anything newer. The flags are built here, from the same names, so a queue
+	// added to cfg.Queues after NewServer still gets one.
+	last := make(map[string]string, len(names))
+	s.woken = make(map[string]*atomic.Bool, len(names))
+	for _, q := range names {
 		id, err := s.rdb.LastStreamID(ctx, q)
 		if err != nil {
 			return err
 		}
 		last[q] = id
+		s.woken[q] = new(atomic.Bool)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -315,7 +314,8 @@ func (s *Server) Start(ctx context.Context, mux *Mux) error {
 // Waiting: a sweep never blocks in Redis. When a sweep of every queue finds
 // nothing, the loop goes idle: it opens the gate for the queue watchers and
 // waits, holding one slot, until a watcher reports new entries; it then sweeps
-// only the woken queues. Every idleSweepInterval it sweeps them all anyway.
+// only the woken queues. Every idleSweepInterval it sweeps them all anyway, on
+// a fixed deadline that wake-ups do not push back.
 // The first sweep that finds work closes the gate again, so the watchers send
 // no commands while the Server is busy.
 func (s *Server) fetchLoop(ctx context.Context) {
@@ -331,10 +331,13 @@ func (s *Server) fetchLoop(ctx context.Context) {
 		paused        map[string]bool
 		pausedChecked time.Time
 		idle          bool
+		nextFullSweep time.Time
 	)
-	refreshPaused := func() {
+	// refreshPaused reloads the paused set at most every pauseCheckInterval and
+	// returns the queues that left it.
+	refreshPaused := func() (resumed []string) {
 		if time.Since(pausedChecked) < pauseCheckInterval {
-			return
+			return nil
 		}
 		pausedChecked = time.Now()
 		names, err := s.rdb.PausedQueues(ctx)
@@ -344,13 +347,19 @@ func (s *Server) fetchLoop(ctx context.Context) {
 			if ctx.Err() == nil {
 				s.logger.Error("chronos: paused-queue lookup failed", "error", err)
 			}
-			return
+			return nil
 		}
 		set := make(map[string]bool, len(names))
 		for _, q := range names {
 			set[q] = true
 		}
+		for q := range paused {
+			if !set[q] {
+				resumed = append(resumed, q)
+			}
+		}
 		paused = set
+		return resumed
 	}
 	for {
 		select {
@@ -366,25 +375,29 @@ func (s *Server) fetchLoop(ctx context.Context) {
 		}
 
 		// Idle: wait for a watcher's wake-up (sweep only the woken queues) or
-		// for the safety-net interval (sweep every queue).
+		// for the next full sweep (sweep every queue). A wake-up that finds
+		// nothing must not postpone the full sweep, so its deadline is fixed.
 		targeted := false
 		if idle {
-			idleTimer.Reset(idleSweepInterval)
-			select {
-			case <-s.wake:
-				targeted = true
-				s.takeWoken(woken)
-			case <-idleTimer.C:
-			case <-ctx.Done():
-				<-s.sem
-				return
+			if wait := time.Until(nextFullSweep); wait > 0 {
+				idleTimer.Reset(wait)
+				select {
+				case <-s.wake:
+					targeted = true
+					s.takeWoken(woken)
+				case <-idleTimer.C:
+				case <-ctx.Done():
+					<-s.sem
+					return
+				}
+				idleTimer.Stop()
 			}
-			idleTimer.Stop()
 		}
 		if !targeted {
 			// This sweep reads every queue after this point, so it covers
 			// whatever earlier wake-ups pointed at.
 			s.clearWoken()
+			nextFullSweep = time.Now().Add(idleSweepInterval)
 		}
 
 		// This round's lookup order.
@@ -406,7 +419,11 @@ func (s *Server) fetchLoop(ctx context.Context) {
 		// discarded WRR pick is harmless: the weights recover on later rounds.
 		// With every queue skipped the sweep reads nothing and the loop goes
 		// (or stays) idle.
-		refreshPaused()
+		// A queue that was just resumed may hold a backlog its watcher already
+		// read past while it was paused, so read it now.
+		for _, q := range refreshPaused() {
+			woken[q] = true
+		}
 		kept := order[:0]
 		for _, q := range order {
 			if paused[q] || (targeted && !woken[q]) {
