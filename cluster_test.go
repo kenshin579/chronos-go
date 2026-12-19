@@ -30,6 +30,7 @@ package chronos
 //  [x] 결과 릴레이 (chain PrevResult + group cjson 내장 Lua) → TestCluster_ResultRelay
 //  [x] ThenGroup (그룹 스테이지 — create-if-absent 펜스·결과 복제·꼬리 상속) → TestCluster_ThenGroup
 //  [x] 그룹 멤버 체인 (마지막 링크만 부모 보고, 링크가 다른 슬롯) → TestCluster_GroupMemberChain
+//  [x] queue watchers (XREVRANGE at Start, XREAD BLOCK per queue on two slots) → TestCluster_QueueWatchersWakeIdleServer
 
 import (
 	"context"
@@ -854,7 +855,7 @@ func TestCluster_PauseResume(t *testing.T) {
 	if err := insp.PauseQueue(ctx, "alpha"); err != nil {
 		t.Fatalf("pause: %v", err)
 	}
-	time.Sleep(pauseCheckInterval + pollBlock + time.Second) // 최악: 진행 중이던 블로킹 라운드 완료까지
+	time.Sleep(pauseCheckInterval + idleSweepInterval + time.Second) // worst case: an idle wait started before the pause ends first
 	if _, err := Enqueue(ctx, c, clArgs{N: 51}, WithQueue("alpha")); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
@@ -1091,3 +1092,41 @@ type clMcOut struct {
 type clMcCb struct{}
 
 func (clMcCb) Kind() string { return "clmc:cb" }
+
+// An idle Server with queues on two slots must pick up a task on either queue
+// at once: each queue's watcher runs its own single-key XREAD on its slot.
+func TestCluster_QueueWatchersWakeIdleServer(t *testing.T) {
+	client := testutil.NewClusterRedis(t)
+	c := NewClient(client)
+	defer c.Close()
+	ctx := context.Background()
+
+	lags := make(chan time.Duration, 16)
+	mux := NewMux()
+	AddHandler(mux, func(_ context.Context, task *Task[watchPingArgs]) error {
+		lags <- time.Since(time.Unix(0, task.Args.Sent))
+		return nil
+	})
+	srv := NewServer(client, ServerConfig{Queues: map[string]int{"alpha": 1, "bravo": 1}, Concurrency: 4})
+	if err := srv.Start(ctx, mux); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	for round := 0; round < 3; round++ {
+		for _, q := range []string{"alpha", "bravo"} {
+			time.Sleep(150 * time.Millisecond) // let the Server go idle
+			if _, err := Enqueue(ctx, c, watchPingArgs{Sent: time.Now().UnixNano()}, WithQueue(q)); err != nil {
+				t.Fatalf("enqueue %s: %v", q, err)
+			}
+			select {
+			case lag := <-lags:
+				if lag > 300*time.Millisecond {
+					t.Errorf("round %d: task in %q picked up after %v, want well under a second", round, q, lag)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("round %d: task in %q was not picked up", round, q)
+			}
+		}
+	}
+}

@@ -34,7 +34,7 @@ func TestServer_PauseStopsConsumptionResumeRestarts(t *testing.T) {
 	if err := r.PauseQueue(ctx, "default"); err != nil {
 		t.Fatalf("pause: %v", err)
 	}
-	time.Sleep(pauseCheckInterval + pollBlock + time.Second) // worst case: stale round finishes its blocking read
+	time.Sleep(pauseCheckInterval + idleSweepInterval + time.Second) // worst case: an idle wait started before the pause ends first
 	for i := 0; i < 3; i++ {
 		if _, err := Enqueue(ctx, c, emailArgs{UserID: "p"}); err != nil {
 			t.Fatalf("enqueue: %v", err)
@@ -84,7 +84,7 @@ func TestServer_PauseOneQueueOthersContinue(t *testing.T) {
 	if err := r.PauseQueue(ctx, "qa"); err != nil {
 		t.Fatalf("pause: %v", err)
 	}
-	time.Sleep(pauseCheckInterval + pollBlock + time.Second)
+	time.Sleep(pauseCheckInterval + idleSweepInterval + time.Second)
 	if _, err := Enqueue(ctx, c, chainArgs{Step: 1}, WithQueue("qa")); err != nil {
 		t.Fatalf("enqueue qa: %v", err)
 	}
