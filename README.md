@@ -162,6 +162,16 @@ srv := chronos.NewServer(rdb, chronos.ServerConfig{
 With `StrictPriority: true`, higher-weight queues are always drained first; a
 lower-weight queue runs only while every higher one is empty.
 
+An idle Server picks up a new task on any of its queues within milliseconds,
+whatever the weights. It runs one watcher per queue for that, and each watcher
+holds a Redis connection while the Server is idle. The watchers get a small
+pool of their own, built from your client's options (`*redis.Client` or
+`*redis.ClusterClient`), so they never take a connection from yours; they show
+up in `CLIENT LIST` as `chronos-watch`, and hooks added to your client do not
+see them. With a client type whose options cannot be copied (a `Ring`, a
+custom wrapper) they share your pool: keep its `PoolSize` well above the
+number of queues.
+
 ### Pausing a queue
 
 `Inspector.PauseQueue` (or `chronos queue pause <q>`, or the web console's
@@ -416,6 +426,9 @@ chronos.RegisterInterval(sched, 100*time.Millisecond, PollArgs{},
 	chronos.WithQueue("poll"), chronos.WithSkipIfStillRunning())
 ```
 
+The job's queue can share a Server with other queues: an idle Server picks up
+a task on any of its queues within milliseconds.
+
 ## Observability
 
 chronos-go is a headless library, so it ships tools to *see* what it is doing:
@@ -453,9 +466,11 @@ See [`docs/OBSERVING.md`](docs/OBSERVING.md) for Redis-level inspection.
 ## How it works
 
 - **Immediate queue**: a Redis Stream per queue with one consumer group. Workers
-  `XREADGROUP` (blocking), run the handler, then `XACK` + `XDEL`. Queues are
-  selected by smooth weighted round-robin (or strictly by weight with
-  `StrictPriority`).
+  claim batches with `XREADGROUP`, run the handler, then `XACK` + `XDEL`. Queues
+  are selected by smooth weighted round-robin (or strictly by weight with
+  `StrictPriority`). When every queue is empty, one watcher per queue blocks on
+  `XREAD`, which claims nothing, and wakes the fetch loop as soon as its stream
+  gets a new entry; the watchers pause while the Server is busy.
 - **Delayed / retry / archived**: sorted sets scored by run-at / retry-at /
   died-at; a forwarder promotes due entries back into the stream.
 - **Crash recovery**: a recoverer `XAUTOCLAIM`s entries whose worker went silent
