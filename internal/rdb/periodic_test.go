@@ -68,36 +68,6 @@ func TestLastFired_RoundTrip(t *testing.T) {
 	}
 }
 
-// A schedule last fired by v1.3 has only the legacy key, in unix seconds. The
-// first read moves it to the new key and deletes the legacy one.
-func TestLastFired_MigratesLegacyKey(t *testing.T) {
-	client := testutil.NewRedis(t)
-	r := NewRDB(client, base.DefaultKeys)
-	ctx := context.Background()
-
-	client.Set(ctx, base.LegacyScheduleLastFiredKey("job:1"), 1700000000, 0)
-	got, ok, err := r.GetLastFired(ctx, "job:1")
-	if err != nil || !ok || !got.Equal(time.Unix(1700000000, 0)) {
-		t.Fatalf("get = %v ok=%v err=%v, want the legacy value", got, ok, err)
-	}
-	if v, err := client.Get(ctx, base.ScheduleLastFiredKey("job:1")).Int64(); err != nil || v != 1700000000000 {
-		t.Errorf("new key = %d err=%v, want 1700000000000", v, err)
-	}
-	if n := client.Exists(ctx, base.LegacyScheduleLastFiredKey("job:1")).Val(); n != 0 {
-		t.Error("legacy key not deleted")
-	}
-
-	// A value another leader already wrote under the new key wins.
-	client.Set(ctx, base.LegacyScheduleLastFiredKey("job:2"), 1700000000, 0)
-	client.Set(ctx, base.ScheduleLastFiredKey("job:2"), 1700000009500, 0)
-	if _, _, err := r.migrateLastFired(ctx, "job:2"); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if v, _ := client.Get(ctx, base.ScheduleLastFiredKey("job:2")).Int64(); v != 1700000009500 {
-		t.Errorf("new key = %d, want the value already there", v)
-	}
-}
-
 // An exclusive schedule skips a trigger while the task its previous trigger
 // enqueued has not reached a terminal state, counts the skip, and resumes once
 // that task is completed, archived or gone.

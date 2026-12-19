@@ -147,46 +147,13 @@ func (r *RDB) SetLastFired(ctx context.Context, scheduleID string, when time.Tim
 }
 
 // GetLastFired returns the trigger a schedule last fired. ok is false if unset.
-// A schedule last fired by v1.3 or earlier has only the legacy key; its value
-// is carried over to the new key here (see migrateLastFired).
 func (r *RDB) GetLastFired(ctx context.Context, scheduleID string) (time.Time, bool, error) {
 	ms, err := r.client.Get(ctx, r.keys.ScheduleLastFiredKey(scheduleID)).Int64()
 	if errors.Is(err, redis.Nil) {
-		return r.migrateLastFired(ctx, scheduleID)
+		return time.Time{}, false, nil
 	}
 	if err != nil {
 		return time.Time{}, false, err
 	}
 	return time.UnixMilli(ms), true, nil
-}
-
-// migrateLastFired moves a schedule's lastFired from the legacy key (unix
-// seconds) to the new one (unix milliseconds) and deletes the legacy key, so a
-// schedule keeps its place across the upgrade: an interval keeps its phase and
-// a trigger due while the schedulers were down still fires. Only single-key
-// commands, since both keys are global. SETNX keeps a value another leader has
-// already written. Remove in v1.5.0.
-func (r *RDB) migrateLastFired(ctx context.Context, scheduleID string) (time.Time, bool, error) {
-	legacyKey := r.keys.LegacyScheduleLastFiredKey(scheduleID)
-	sec, err := r.client.Get(ctx, legacyKey).Int64()
-	if errors.Is(err, redis.Nil) {
-		return time.Time{}, false, nil // never fired, under either key
-	}
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	last := time.Unix(sec, 0)
-	key := r.keys.ScheduleLastFiredKey(scheduleID)
-	set, err := r.client.SetNX(ctx, key, last.UnixMilli(), 0).Result()
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	if !set {
-		ms, err := r.client.Get(ctx, key).Int64()
-		if err != nil {
-			return time.Time{}, false, err
-		}
-		last = time.UnixMilli(ms)
-	}
-	return last, true, r.client.Del(ctx, legacyKey).Err()
 }

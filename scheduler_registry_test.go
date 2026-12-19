@@ -72,7 +72,7 @@ func TestScheduler_PrunesStaleRegistryEntriesOnStart(t *testing.T) {
 	old := time.Now().Add(-10 * time.Minute).Unix()
 	client.HSet(ctx, "chronos:schedules", "ghost#1",
 		fmt.Sprintf(`{"kind":"ghost:job","queue":"default","spec":"@every 1s","registered_at":%d,"last_seen":%d}`, old, old))
-	client.Set(ctx, "chronos:sched:ghost#1:last", 1700000000, 0)
+	client.Set(ctx, "chronos:sched:ghost#1:last-ms", 1700000000000, 0)
 
 	s := NewScheduler(client, SchedulerConfig{LeaderTTL: time.Second})
 	if err := RegisterInterval(s, time.Hour, emailArgs{UserID: "prune"}); err != nil {
@@ -92,7 +92,7 @@ func TestScheduler_PrunesStaleRegistryEntriesOnStart(t *testing.T) {
 				t.Fatalf("wrong schedule survived: %+v", st.Schedules[0])
 			}
 			// 발화 이력까지 지워야 kind="" 항목으로 되살아나지 않는다.
-			if n, err := client.Exists(ctx, "chronos:sched:ghost#1:last").Result(); err != nil || n != 0 {
+			if n, err := client.Exists(ctx, "chronos:sched:ghost#1:last-ms").Result(); err != nil || n != 0 {
 				t.Errorf("ghost last-fired key = %d err=%v, want deleted", n, err)
 			}
 			return
@@ -141,9 +141,8 @@ func TestScheduler_PrunesEntriesThatGoStaleWhileRunning(t *testing.T) {
 func TestSchedulerStatus_MergesHistoryOnlyEntries(t *testing.T) {
 	client := testutil.NewRedis(t)
 	ctx := context.Background()
-	// 레지스트리 없이 발화 이력만 있는 구버전 잔재.
-	// legacy#9 은 v1.3 키(초)만, fresh#8 은 새 키(밀리초)만 있다.
-	client.Set(ctx, "chronos:sched:legacy#9:last", 1700000000, 0)
+	// 레지스트리 없이 발화 이력만 있는 잔재.
+	client.Set(ctx, "chronos:sched:gone#9:last-ms", 1700000000000, 0)
 	client.Set(ctx, "chronos:sched:fresh#8:last-ms", 1700000000250, 0)
 	insp := NewInspector(client)
 	st, err := insp.SchedulerStatus(ctx)
@@ -151,7 +150,7 @@ func TestSchedulerStatus_MergesHistoryOnlyEntries(t *testing.T) {
 		t.Fatalf("status: %+v err=%v", st, err)
 	}
 	for _, sc := range st.Schedules {
-		want := map[string]int64{"legacy#9": 1700000000000, "fresh#8": 1700000000250}[sc.ID]
+		want := map[string]int64{"gone#9": 1700000000000, "fresh#8": 1700000000250}[sc.ID]
 		if want == 0 || sc.LastFired.UnixMilli() != want || sc.Kind != "" || sc.Stale {
 			t.Errorf("history-only entry wrong: %+v", sc)
 		}

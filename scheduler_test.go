@@ -2,7 +2,6 @@ package chronos
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -356,37 +355,5 @@ func TestScheduler_LapsedLeaseStartsNewTerm(t *testing.T) {
 	}
 	if n := client.XLen(ctx, base.StreamKey("default")).Val(); n != 0 {
 		t.Errorf("enqueued %d tasks on a lapsed lease, want none", n)
-	}
-}
-
-// After an upgrade the leader carries a schedule's place over from the v1.3
-// key (unix seconds): the trigger due while the schedulers were down fires on
-// the schedule's old grid, and the legacy key is replaced by the new one.
-func TestScheduler_MigratesLegacyLastFired(t *testing.T) {
-	client := testutil.NewRedis(t)
-	ctx := context.Background()
-	s := NewScheduler(client, SchedulerConfig{LeaderTTL: 500 * time.Millisecond})
-	if err := RegisterInterval(s, time.Hour, tickArgs{}); err != nil {
-		t.Fatalf("register: %v", err)
-	}
-	id := s.entries[0].id
-	last := time.Now().Add(-time.Hour - 3*time.Second).Truncate(time.Second)
-	client.Set(ctx, base.LegacyScheduleLastFiredKey(id), last.Unix(), 0)
-	if err := s.Start(ctx); err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	t.Cleanup(func() { s.Shutdown(context.Background()) })
-
-	want := last.Add(time.Hour)
-	taskKey := base.TaskKey("default", fmt.Sprintf("%s:%d", id, want.UnixMilli()))
-	waitFor(t, 3*time.Second, "the trigger due during the downtime", func() bool {
-		return client.Exists(ctx, taskKey).Val() == 1
-	})
-	waitFor(t, 3*time.Second, "lastFired under the new key", func() bool {
-		v, err := client.Get(ctx, base.ScheduleLastFiredKey(id)).Int64()
-		return err == nil && v == want.UnixMilli()
-	})
-	if n := client.Exists(ctx, base.LegacyScheduleLastFiredKey(id)).Val(); n != 0 {
-		t.Error("legacy lastFired key survived the migration")
 	}
 }
