@@ -1,0 +1,79 @@
+name: Lint and Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Every check runs even when an earlier one failed, so one run shows every problem.
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      REDIS_ADDR: 127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "gofmt needed:"; echo "$out"; exit 1; fi
+
+      - name: go vet (core)
+        if: ${{ !cancelled() }}
+        run: go vet ./...
+
+      - name: go vet (contrib/prometheus)
+        if: ${{ !cancelled() }}
+        working-directory: contrib/prometheus
+        run: go vet ./...
+
+      - name: go vet (contrib/webui)
+        if: ${{ !cancelled() }}
+        working-directory: contrib/webui
+        run: go vet ./...
+
+      - name: Test (core, -p 1 for the shared Redis DB)
+        if: ${{ !cancelled() }}
+        run: .github/scripts/go-test.sh core ./... -race -p 1
+
+      - name: Test (contrib/prometheus)
+        if: ${{ !cancelled() }}
+        working-directory: contrib/prometheus
+        run: ../../.github/scripts/go-test.sh prometheus ./... -race
+
+      - name: Test (contrib/webui)
+        if: ${{ !cancelled() }}
+        working-directory: contrib/webui
+        run: ../../.github/scripts/go-test.sh webui ./... -race -p 1
+
+      - name: Write the job summary
+        if: ${{ !cancelled() }}
+        run: .github/scripts/test-report.sh "$RUNNER_TEMP/test-results" >> "$GITHUB_STEP_SUMMARY"
+
+      # Read by comment-test-results.yml, which posts them on the pull request.
+      - name: Upload test results
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results
+          path: ${{ runner.temp }}/test-results
+          retention-days: 7
+          overwrite: true

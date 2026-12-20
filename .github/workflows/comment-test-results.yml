@@ -1,0 +1,57 @@
+name: Comment Test Results
+
+# A pull request from a fork gets a read-only token in "Lint and Test", so the
+# comment is posted from here, where the token can write.
+#
+# Because of that token, never check out or run code from the pull request in this
+# workflow, and treat the downloaded results as untrusted text.
+on:
+  workflow_run:
+    workflows: [Lint and Test]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      (github.event.workflow_run.conclusion == 'success' ||
+      github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    # One at a time per pull request branch, so two runs cannot both create the comment.
+    concurrency:
+      group: comment-test-results-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+    steps:
+      # Checks out the default branch, not the pull request.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Missing when the run failed before the tests; the report then says so.
+      - name: Download test results
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: test-results
+          path: ${{ runner.temp }}/test-results
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      # The branch name is chosen by the contributor: pass it through env, never
+      # through an expression inside the script.
+      - name: Comment on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: .github/scripts/comment-test-results.sh "$RUNNER_TEMP/test-results"
