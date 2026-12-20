@@ -529,9 +529,11 @@ The repo ships a disposable 6-node cluster and a script-complete integration
 suite (every Lua script and command pattern runs on cluster at least once):
 
 ```bash
-cd deploy/redis-cluster && docker compose up -d && cd ../..
+cd deploy/redis-cluster && docker compose up -d --wait && cd ../..
 make test-cluster
 ```
+
+CI runs the same suite on every pull request.
 
 ## Sharing a Redis database
 
@@ -628,8 +630,9 @@ default `127.0.0.1:6379`). They share a logical DB, so run packages serially:
 make check        # gofmt + vet + go test ./... -race -p 1 + contrib tests
 ```
 
-Cluster integration tests are opt-in: `make test-cluster` (see
-[`deploy/redis-cluster`](deploy/redis-cluster)).
+CI runs the Redis Cluster integration tests on every pull request. Locally they
+are optional and skipped by default: start the cluster in
+[`deploy/redis-cluster`](deploy/redis-cluster) and run `make test-cluster`.
 
 Before major releases, run `make soak` — an hour-long leak soak against a
 local Redis (heap / goroutine / keyspace trend check; `-duration 4h` for

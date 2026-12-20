@@ -27,7 +27,7 @@ go test -run TestScheduler ./ -p 1        # root package only
 Other targets:
 
 ```bash
-make test-cluster  # opt-in; needs the 6-node cluster from deploy/redis-cluster (docker compose up -d)
+make test-cluster  # optional locally, CI runs these on every PR; needs the 6-node cluster from deploy/redis-cluster (docker compose up -d --wait)
 make bench         # benchmark matrix vs asynq (benchmarks/ is a separate module, FLUSHES DB 15)
 make soak          # 1h leak soak; run 4h before a major release
 make soak-quick    # 3m wiring check (informational)

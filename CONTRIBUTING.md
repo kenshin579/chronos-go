@@ -15,13 +15,14 @@ go test ./... -p 1  # -p 1 is required: packages share Redis DB 15 and flush it,
                     # so parallel package execution clobbers state
 ```
 
-## Redis Cluster (optional)
+## Redis Cluster (optional locally)
 
-Cluster-safety smoke tests run against a disposable local cluster:
+CI runs the cluster-safety tests on every pull request. To run them yourself,
+start the disposable local cluster first:
 
 ```bash
-cd deploy/redis-cluster && docker compose up -d   # 6-node cluster
-make test-cluster                                  # opt-in; skipped without the env
+cd deploy/redis-cluster && docker compose up -d --wait   # 6-node cluster
+make test-cluster   # other targets skip these tests unless REDIS_CLUSTER_ADDRS is set
 ```
 
 ## Soak test (optional)

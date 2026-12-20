@@ -31,6 +31,7 @@ package chronos
 //  [x] ThenGroup (그룹 스테이지 — create-if-absent 펜스·결과 복제·꼬리 상속) → TestCluster_ThenGroup
 //  [x] 그룹 멤버 체인 (마지막 링크만 부모 보고, 링크가 다른 슬롯) → TestCluster_GroupMemberChain
 //  [x] queue watchers (XREVRANGE at Start, XREAD BLOCK per queue on two slots) → TestCluster_QueueWatchersWakeIdleServer
+//  [x] key prefix keeps a queue's slot (CLUSTER KEYSLOT)    → TestCluster_PrefixIsSlotNeutral
 
 import (
 	"context"
@@ -663,11 +664,11 @@ func TestCluster_TwoQueuesDifferentSlots(t *testing.T) {
 	})
 }
 
-// TestPrefixIsSlotNeutral asserts a key prefix does not change the cluster
-// slot: Redis hashes only the first {...} pair and ignores bytes before it.
+// TestCluster_PrefixIsSlotNeutral asserts a key prefix does not change the
+// cluster slot: Redis hashes only the first {...} pair and ignores bytes before it.
 // Every multi-key Lua script depends on a queue's keys sharing one slot, so if
 // this were false the prefix feature would break clustered deployments.
-func TestPrefixIsSlotNeutral(t *testing.T) {
+func TestCluster_PrefixIsSlotNeutral(t *testing.T) {
 	client := testutil.NewClusterRedis(t)
 	ctx := context.Background()
 
