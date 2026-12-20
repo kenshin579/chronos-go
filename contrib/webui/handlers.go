@@ -130,7 +130,10 @@ func (s *server) queueDetail(w http.ResponseWriter, r *http.Request) {
 		tasks = kept
 	}
 	paused := false
-	if names, perr := s.insp.PausedQueues(r.Context()); perr == nil {
+	pausedLookupOK := true
+	if names, perr := s.insp.PausedQueues(r.Context()); perr != nil {
+		pausedLookupOK = false
+	} else {
 		for _, n := range names {
 			if n == queue {
 				paused = true
@@ -139,22 +142,24 @@ func (s *server) queueDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	render(w, "queue", struct {
 		pageData
-		Queue      string
-		State      string
-		States     []string
-		Tasks      []*chronos.TaskInfo
-		Msg        string
-		KindFilter string
-		Paused     bool
+		Queue          string
+		State          string
+		States         []string
+		Tasks          []*chronos.TaskInfo
+		Msg            string
+		KindFilter     string
+		Paused         bool
+		PausedLookupOK bool
 	}{
-		pageData:   pageData{Title: queue, Conn: s.conn},
-		Queue:      queue,
-		State:      state,
-		States:     listStates,
-		Tasks:      tasks,
-		Msg:        r.URL.Query().Get("msg"),
-		KindFilter: r.URL.Query().Get("kind"),
-		Paused:     paused,
+		pageData:       pageData{Title: queue, Conn: s.conn},
+		Queue:          queue,
+		State:          state,
+		States:         listStates,
+		Tasks:          tasks,
+		Msg:            r.URL.Query().Get("msg"),
+		KindFilter:     r.URL.Query().Get("kind"),
+		Paused:         paused,
+		PausedLookupOK: pausedLookupOK,
 	})
 }
 func (s *server) taskDetail(w http.ResponseWriter, r *http.Request) {
