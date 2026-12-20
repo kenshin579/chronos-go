@@ -597,6 +597,33 @@ func TestQueuePauseToggle(t *testing.T) {
 	}
 }
 
+func TestQueueDetail_PauseLookupFailure(t *testing.T) {
+	client := newTestRedis(t)
+	seedScheduled(t, client)
+	// A string at the paused key makes SMEMBERS fail with WRONGTYPE while
+	// ListTasks still succeeds, so only the pause lookup fails.
+	if err := client.Set(context.Background(), "chronos:paused", "x", 0).Err(); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+
+	srv := httptest.NewServer(Handler(chronos.NewInspector(client)))
+	defer srv.Close()
+
+	resp := mustGet(t, srv.URL+"/queues/default")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body := readBody(t, resp)
+	if !strings.Contains(body, "pause status unavailable") {
+		t.Errorf("failed lookup not reported:\n%s", body)
+	}
+	for _, action := range []string{"pause", "resume"} {
+		if strings.Contains(body, `action="/queues/default/`+action+`"`) {
+			t.Errorf("%s button shown while the pause state is unknown", action)
+		}
+	}
+}
+
 func TestSchedulerPage_RegistryColumns(t *testing.T) {
 	client := newTestRedis(t)
 	client.HSet(context.Background(), "chronos:schedules", "regjob#1",
