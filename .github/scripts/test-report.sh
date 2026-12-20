@@ -3,9 +3,8 @@
 #
 #   test-report.sh <results-dir>
 #
-# The results may come from a fork, so nothing in them is trusted: counts are
-# computed here, and names and output are HTML-escaped inside <pre>, where
-# GitHub renders neither Markdown nor @mentions.
+# Names and output are HTML-escaped inside <pre>, so GitHub shows them as they are
+# instead of rendering them as Markdown.
 set -euo pipefail
 
 dir=$1

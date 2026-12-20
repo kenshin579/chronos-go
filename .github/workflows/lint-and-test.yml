@@ -67,13 +67,3 @@ jobs:
       - name: Write the job summary
         if: ${{ !cancelled() }}
         run: .github/scripts/test-report.sh "$RUNNER_TEMP/test-results" >> "$GITHUB_STEP_SUMMARY"
-
-      # Read by comment-test-results.yml, which posts them on the pull request.
-      - name: Upload test results
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-results
-          path: ${{ runner.temp }}/test-results
-          retention-days: 7
-          overwrite: true
