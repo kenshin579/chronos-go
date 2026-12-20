@@ -1,6 +1,6 @@
 # chronos-go
 
-[![CI](https://github.com/kenshin579/chronos-go/actions/workflows/ci.yml/badge.svg)](https://github.com/kenshin579/chronos-go/actions/workflows/ci.yml)
+[![Lint and Test](https://github.com/kenshin579/chronos-go/actions/workflows/lint-and-test.yml/badge.svg)](https://github.com/kenshin579/chronos-go/actions/workflows/lint-and-test.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/kenshin579/chronos-go.svg)](https://pkg.go.dev/github.com/kenshin579/chronos-go)
 [![Docs](https://img.shields.io/badge/docs-chronos--go.advenoh.pe.kr-6366f1)](https://chronos-go.advenoh.pe.kr)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

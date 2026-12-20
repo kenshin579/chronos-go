@@ -1,0 +1,65 @@
+name: Comment Test Results
+
+# Leaves one line on the pull request saying whether "Lint and Test" passed, and
+# updates it on later runs.
+#
+# It is a separate workflow because a pull request from a fork gets a read-only
+# token in "Lint and Test". The token here can write, so never check out or run
+# code from the pull request in this workflow.
+on:
+  workflow_run:
+    workflows: [Lint and Test]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      (github.event.workflow_run.conclusion == 'success' ||
+      github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    # One at a time per pull request branch, so two runs cannot both create the comment.
+    concurrency:
+      group: comment-test-results-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+    steps:
+      # The branch name is chosen by the contributor: pass it through env, never
+      # through an expression inside the script.
+      - name: Comment on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          MARKER: <!-- test-results -->
+        run: |
+          # workflow_run carries no pull request number, so look it up by branch.
+          # Matching the commit too drops a run that a newer push has replaced.
+          pr=$(gh api --method GET "repos/$REPO/pulls" -f state=open -f head="$HEAD" \
+            --jq 'map(select(.head.sha == env.HEAD_SHA))[0].number // empty')
+          if [ -z "$pr" ]; then
+            echo "No open pull request is at $HEAD_SHA, nothing to comment on."
+            exit 0
+          fi
+
+          if [ "$CONCLUSION" = success ]; then
+            result="✅ **Lint and Test passed**"
+          else
+            result="❌ **Lint and Test failed**"
+          fi
+          body="$MARKER
+          $result · \`${HEAD_SHA:0:7}\` · [details]($RUN_URL)"
+
+          ids=$(gh api --paginate "repos/$REPO/issues/$pr/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER))) | .id')
+          id=${ids%%$'\n'*}
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$id" -f body="$body" --jq .html_url
+          else
+            gh api --method POST "repos/$REPO/issues/$pr/comments" -f body="$body" --jq .html_url
+          fi
