@@ -14,10 +14,14 @@ test-contrib:
 	cd contrib/prometheus && go test ./... -race
 
 # Cluster integration tests. Requires the disposable cluster from
-# deploy/redis-cluster (docker compose up -d). Skipped when the env is unset.
+# deploy/redis-cluster (docker compose up -d --wait). CI runs the same tests on
+# every pull request; other targets skip them unless REDIS_CLUSTER_ADDRS is set.
+# -count=1 bypasses the test cache, which would report an earlier pass even when
+# the cluster is down.
+test-cluster: export REDIS_CLUSTER_ADDRS = 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
 test-cluster:
-	REDIS_CLUSTER_ADDRS=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 \
-		go test -run 'TestCluster_' -p 1 -race .
+	go test -run 'TestCluster_' -count=1 -p 1 -race .
+	cd contrib/webui && go test -run 'TestClusterSmoke_' -count=1 -race .
 
 # Run the full benchmark matrix against a local Redis (DB 15 is FLUSHED).
 # See docs/BENCHMARKS.md for methodology. Scaling: C in {1,4,16,64}.

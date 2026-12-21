@@ -24,6 +24,9 @@ jobs:
           --health-retries 5
     env:
       REDIS_ADDR: 127.0.0.1:6379
+      # Set for the whole job: the cluster tests run inside the normal test steps,
+      # and they fail instead of skipping when the cluster is down.
+      REDIS_CLUSTER_ADDRS: 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
     steps:
       - uses: actions/checkout@v4
 
@@ -49,6 +52,10 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: contrib/webui
         run: go vet ./...
+
+      - name: Start the Redis Cluster
+        if: ${{ !cancelled() }}
+        run: docker compose -f deploy/redis-cluster/docker-compose.yml up -d --wait
 
       - name: Test (core, -p 1 for the shared Redis DB)
         if: ${{ !cancelled() }}
