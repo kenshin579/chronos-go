@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -473,6 +474,22 @@ func (s *Server) fetchLoop(ctx context.Context) {
 				if ctx.Err() != nil {
 					<-s.sem
 					return
+				}
+				// The consumer group is gone while the Server runs: Redis lost
+				// its data (restart without persistence, FLUSHDB, failover to
+				// a replica without the group) or the group was destroyed.
+				// Recreate it here, since Start alone would leave the queue
+				// stopped until a restart. The new group starts at "0", so
+				// entries still in the stream are delivered again, including
+				// ones a worker is running now; those may run twice, which is
+				// the documented at-least-once behavior. Other Servers may
+				// recreate it at the same time; BUSYGROUP is ignored. The next
+				// sweep, at most idleSweepInterval later, reads the queue.
+				if strings.HasPrefix(err.Error(), "NOGROUP") {
+					if gerr := s.rdb.EnsureGroup(ctx, q); gerr == nil {
+						s.logger.Warn("chronos: consumer group was missing; recreated it", "queue", q)
+						continue
+					}
 				}
 				s.logger.Error("chronos: dequeue failed", "queue", q, "error", err)
 				continue
