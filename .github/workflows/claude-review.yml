@@ -1,0 +1,17 @@
+name: Claude Review
+
+# The shared workflow in kenshin579/actions reads the pull request and comments on the lines with critical problems only. The rest is folded in a summary comment.
+# It reviews once when the pull request opens, and once more on the next push if it found something critical. The check never fails because of a finding.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    uses: kenshin579/actions/.github/workflows/claude-review.yml@main
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
