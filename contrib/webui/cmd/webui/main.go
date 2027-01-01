@@ -2,6 +2,7 @@
 //
 //	go run ./cmd/webui --db 15                                   # standalone (default)
 //	go run ./cmd/webui --cluster --redis n1:7000,n2:7001         # Redis Cluster
+//	go run ./cmd/webui --prefix myapp                            # an app using NewNamespace(rdb, "myapp")
 //
 // It binds 127.0.0.1:8080 by default and opens your browser. To expose it
 // remotely, set --addr 0.0.0.0:8080 and put it behind an authenticating
@@ -31,18 +32,26 @@ import (
 	"github.com/kenshin579/chronos-go/contrib/webui"
 )
 
+// defaultPrefix is the key prefix of an application that uses no namespace.
+const defaultPrefix = "chronos"
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "HTTP listen address")
 	standalone := flag.Bool("standalone", false, "connect to a standalone Redis (default)")
 	cluster := flag.Bool("cluster", false, "connect to a Redis Cluster (--redis takes comma-separated seed nodes)")
 	redisAddr := flag.String("redis", "127.0.0.1:6379", "Redis address (comma-separated for --cluster)")
 	db := flag.Int("db", 0, "Redis logical database (standalone only; cluster has only DB 0)")
+	prefix := flag.String("prefix", defaultPrefix, "key prefix of the application (the one it passes to NewNamespace)")
 	noOpen := flag.Bool("no-open", false, "do not open a browser on start")
 	flag.Parse()
 
 	rdb, err := buildClient(*standalone, *cluster, *redisAddr, *db)
 	if err != nil {
 		log.Fatalf("webui: %v", err)
+	}
+	ns, err := newNamespace(rdb, *prefix)
+	if err != nil {
+		log.Fatalf("webui: invalid --prefix: %v", err)
 	}
 	if err := rdb.Ping(context.Background()).Err(); err != nil {
 		log.Fatalf("cannot reach Redis at %s: %v", *redisAddr, err)
@@ -53,7 +62,11 @@ func main() {
 	if *cluster {
 		conn = fmt.Sprintf("cluster (%d seed)", len(splitAddrs(*redisAddr)))
 	}
-	srv := &http.Server{Addr: *addr, Handler: webui.Handler(chronos.NewInspector(rdb), webui.WithConnInfo(conn))}
+	// Its actions are destructive, so show which application they act on.
+	if ns.Prefix() != defaultPrefix {
+		conn += " prefix " + ns.Prefix()
+	}
+	srv := &http.Server{Addr: *addr, Handler: webui.Handler(ns.NewInspector(), webui.WithConnInfo(conn))}
 
 	ln, lerr := net.Listen("tcp", *addr)
 	if lerr != nil {
@@ -61,7 +74,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("chronos-go console on http://%s (redis %s db %d)", *addr, *redisAddr, *db)
+		log.Printf("chronos-go console on http://%s (redis %s db %d prefix %s)", *addr, *redisAddr, *db, ns.Prefix())
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("serve: %v", err)
 		}
@@ -98,6 +111,18 @@ func buildClient(standalone, cluster bool, addr string, db int) (redis.Universal
 		return redis.NewClusterClient(&redis.ClusterOptions{Addrs: addrs}), nil
 	}
 	return redis.NewClient(&redis.Options{Addr: addr, DB: db}), nil
+}
+
+// newNamespace returns the namespace of the application to show. An invalid
+// prefix is a typo on the command line, so the panic NewNamespace raises for it
+// becomes an error. Mirrors cmd/chronos, like buildClient.
+func newNamespace(client redis.UniversalClient, prefix string) (ns *chronos.Namespace, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			ns, err = nil, errors.New(strings.TrimPrefix(fmt.Sprint(r), "chronos: "))
+		}
+	}()
+	return chronos.NewNamespace(client, prefix), nil
 }
 
 // splitAddrs splits a comma-separated address list, trimming whitespace and

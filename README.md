@@ -445,6 +445,7 @@ chronos-go is a headless library, so it ships tools to *see* what it is doing:
   go run ./cmd/chronos queue pause default        # stop consuming (resume to undo)
   go run ./cmd/chronos task run default <id>   # re-run a dead-letter
   go run ./cmd/chronos task rm  default <id>
+  go run ./cmd/chronos --prefix myapp queue ls    # an app using NewNamespace
   ```
 - **Inspector API** — the same data programmatically (`chronos.NewInspector`).
 - **Prometheus + Grafana** — a `Metrics` hook (core, dependency-free) plus a
@@ -459,6 +460,7 @@ chronos-go is a headless library, so it ships tools to *see* what it is doing:
   ```bash
   cd contrib/webui && go run ./cmd/webui                 # standalone
   go run ./cmd/webui --cluster --redis n1:7000           # Redis Cluster
+  go run ./cmd/webui --prefix myapp                      # an app using NewNamespace
   ```
 
 See [`docs/OBSERVING.md`](docs/OBSERVING.md) for Redis-level inspection.
@@ -562,6 +564,13 @@ does not — Cluster has only DB 0.
 The package-level `NewClient` / `NewServer` / `NewScheduler` / `NewInspector`
 are equivalent to the default `chronos` prefix, so existing deployments are
 unaffected and need no migration.
+
+The CLI and the web console show one application at a time: the default prefix,
+or the one you name with `--prefix`. Put the flag before the command.
+
+```bash
+chronos --prefix inspireme queue ls
+```
 
 **Changing the prefix of a running deployment requires draining in-flight tasks
 first.** A task's unique-lock key is stored in its body, so a task enqueued

@@ -25,11 +25,13 @@ the public `chronos.Inspector`. It complements Grafana (metrics) and the CLI:
 ```bash
 go run ./cmd/webui --db 0                                  # standalone (default)
 go run ./cmd/webui --cluster --redis n1:7000,n2:7001       # Redis Cluster
+go run ./cmd/webui --prefix myapp                          # an app using NewNamespace(rdb, "myapp")
 ```
 
 Flags: `--addr` (default `127.0.0.1:8080`), `--standalone`/`--cluster`
 (mutually exclusive; default standalone), `--redis` (comma-separated seeds for
 `--cluster`), `--db` (standalone only — Redis Cluster has only database 0),
+`--prefix` (key prefix of the application to show, default `chronos`),
 `--no-open` (skip opening a browser).
 
 ## Try it with sample data

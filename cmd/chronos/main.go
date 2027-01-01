@@ -2,11 +2,14 @@
 //
 //	chronos [--redis addr] [--db n] queue ls                       # standalone (default)
 //	chronos --cluster --redis n1:7000,n2:7001 queue ls             # Redis Cluster
+//	chronos --prefix myapp queue ls                                # an app using NewNamespace(rdb, "myapp")
 //	chronos [flags] queue pause  <queue>                            # stop consumption (~1s); unknown names are accepted and stay paused until resume
 //	chronos [flags] queue resume <queue>
 //	chronos [flags] task ls   <queue> <scheduled|retry|archived|completed>
 //	chronos [flags] task run  <queue> <task-id>
 //	chronos [flags] task rm   <queue> <task-id>
+//
+// Flags go before the command.
 package main
 
 import (
@@ -24,11 +27,15 @@ import (
 	"github.com/kenshin579/chronos-go"
 )
 
+// defaultPrefix is the key prefix of an application that uses no namespace.
+const defaultPrefix = "chronos"
+
 func main() {
 	standalone := flag.Bool("standalone", false, "connect to a standalone Redis (default)")
 	cluster := flag.Bool("cluster", false, "connect to a Redis Cluster (--redis takes comma-separated seed nodes)")
 	addr := flag.String("redis", envOr("REDIS_ADDR", "127.0.0.1:6379"), "Redis address (comma-separated for --cluster)")
 	db := flag.Int("db", 0, "Redis database number (standalone only; cluster has only DB 0)")
+	prefix := flag.String("prefix", defaultPrefix, "key prefix of the application (the one it passes to NewNamespace)")
 	flag.Parse()
 
 	client, err := buildClient(*standalone, *cluster, *addr, *db)
@@ -37,8 +44,14 @@ func main() {
 		os.Exit(2)
 	}
 
+	ns, err := newNamespace(client, *prefix)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "chronos: invalid --prefix:", err)
+		os.Exit(2)
+	}
+
 	// Not deferred: os.Exit skips deferred calls, so close explicitly first.
-	code := run(flag.Args(), client, os.Stdout)
+	code := run(flag.Args(), ns.NewInspector(), os.Stdout)
 	_ = client.Close()
 	os.Exit(code)
 }
@@ -62,6 +75,18 @@ func buildClient(standalone, cluster bool, addr string, db int) (redis.Universal
 	return redis.NewClient(&redis.Options{Addr: addr, DB: db}), nil
 }
 
+// newNamespace returns the namespace of the application to inspect. An invalid
+// prefix is a typo on the command line, so the panic NewNamespace raises for it
+// becomes an error.
+func newNamespace(client redis.UniversalClient, prefix string) (ns *chronos.Namespace, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			ns, err = nil, errors.New(strings.TrimPrefix(fmt.Sprint(r), "chronos: "))
+		}
+	}()
+	return chronos.NewNamespace(client, prefix), nil
+}
+
 // splitAddrs splits a comma-separated address list, trimming whitespace and
 // dropping empty entries.
 func splitAddrs(s string) []string {
@@ -82,14 +107,17 @@ func envOr(key, def string) string {
 	return def
 }
 
-// run executes a CLI command against the given client, writing to out. It
+// run executes a CLI command through the given Inspector, writing to out. It
 // returns a process exit code. Split out from main for testability.
-func run(args []string, client redis.UniversalClient, out io.Writer) int {
+//
+// Every command takes an exact number of arguments. Flag parsing stops at the
+// command, so a flag written after it lands here: ignoring it would run the
+// command on the wrong application (queue pause q --prefix myapp).
+func run(args []string, insp *chronos.Inspector, out io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(out, "usage: chronos <queue|task> ...")
 		return 2
 	}
-	insp := chronos.NewInspector(client)
 	ctx := context.Background()
 
 	switch args[0] {
@@ -97,10 +125,12 @@ func run(args []string, client redis.UniversalClient, out io.Writer) int {
 		if len(args) >= 2 {
 			switch args[1] {
 			case "ls":
-				return queueLs(ctx, insp, out)
+				if len(args) == 2 {
+					return queueLs(ctx, insp, out)
+				}
 			case "pause", "resume":
-				if len(args) < 3 {
-					fmt.Fprintf(out, "usage: chronos queue %s <queue>\n", args[1])
+				if len(args) != 3 {
+					fmt.Fprintf(out, "usage: chronos [flags] queue %s <queue>\n", args[1])
 					return 2
 				}
 				var err error
@@ -135,7 +165,7 @@ func run(args []string, client redis.UniversalClient, out io.Writer) int {
 			}
 		}
 	}
-	fmt.Fprintf(out, "unknown or malformed command: %v\n", args)
+	fmt.Fprintf(out, "unknown or malformed command (flags go before the command): %v\n", args)
 	return 2
 }
 
