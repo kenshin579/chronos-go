@@ -12,9 +12,9 @@ const (
 	StatePending   TaskState = iota + 1 // in the stream, awaiting a worker
 	StateActive                         // read by a worker (in the consumer group PEL)
 	StateCompleted                      // finished successfully
-	StateRetry                          // failed, awaiting retry (M2)
-	StateArchived                       // dead-letter (M2)
-	StateScheduled                      // delayed, awaiting its time (M3)
+	StateRetry                          // failed, awaiting retry
+	StateArchived                       // dead-letter
+	StateScheduled                      // delayed, awaiting its time
 )
 
 // String returns the lowercase name of the state.

@@ -1052,8 +1052,9 @@ func (s *Server) janitorLoop(ctx context.Context) {
 }
 
 // Shutdown stops fetching and waits for in-flight tasks to finish, bounded by
-// ctx. In-flight tasks that do not finish before ctx expires are left unacked
-// and will be recovered by another instance in a later milestone.
+// ctx. In-flight tasks that do not finish before ctx expires are left unacked;
+// any running Server that serves the queue reclaims them once they have been
+// idle for RecoverMinIdle, which counts as one failed attempt.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s.cancel != nil {
 		s.cancel()

@@ -147,8 +147,9 @@ type Dequeued struct {
 // It reads a single stream so that a message delivered by XREADGROUP is never
 // dropped: with multiple STREAMS Redis may return entries for several streams
 // in one call, but reading only the first would leave the rest in the
-// consumer's PEL (already delivered via ">", so unrecoverable in M1). Callers
-// scan queues one at a time to honor priority.
+// consumer's PEL: already delivered via ">", so they would sit there until the
+// recoverer reclaimed them, at the cost of a retry attempt. Callers scan queues
+// one at a time to honor priority.
 func (r *RDB) DequeueBatch(ctx context.Context, consumer string, block time.Duration, qname string, count int) ([]Dequeued, error) {
 	if count < 1 {
 		count = 1 // go-redis omits COUNT when 0, which would read unbounded
