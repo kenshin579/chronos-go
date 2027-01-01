@@ -136,8 +136,15 @@ type Server struct {
 
 	mux    *Mux
 	sem    chan struct{}
-	wg     sync.WaitGroup
 	cancel context.CancelFunc
+
+	// workers counts the fetch loop and the task goroutines it starts; wg counts
+	// every other goroutine, including one that waits for workers, so wg.Wait
+	// covers them all. They are separate because the heartbeat must outlive the
+	// workers: it stops when they are done, or when stopHeartbeat is called.
+	workers       sync.WaitGroup
+	wg            sync.WaitGroup
+	stopHeartbeat context.CancelFunc
 
 	// Queue watchers (watch.go). gate is open while the fetch loop is idle; a
 	// watcher that sees new entries sets its queue's woken flag, then sends on
@@ -250,7 +257,9 @@ func (s *Server) queuesByWeight() []string {
 
 // Start ensures consumer groups exist and launches the fetch loop. It returns
 // once startup is complete; processing continues in the background until
-// Shutdown is called or ctx is cancelled.
+// Shutdown is called or ctx is cancelled. Cancelling ctx stops fetching and
+// cancels running handlers, as Shutdown does, but sets no limit on how long
+// they may take to return: their leases are refreshed until they do.
 func (s *Server) Start(ctx context.Context, mux *Mux) error {
 	s.mux = mux
 	if len(s.cfg.Queues) == 0 {
@@ -280,8 +289,20 @@ func (s *Server) Start(ctx context.Context, mux *Mux) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 
-	s.wg.Add(1)
+	// The heartbeat does not stop with runCtx: a handler that is still draining
+	// needs its lease, or another Server would run the task concurrently.
+	beatCtx, stopHeartbeat := context.WithCancel(context.WithoutCancel(ctx))
+	s.stopHeartbeat = stopHeartbeat
+
+	s.workers.Add(1)
 	go s.fetchLoop(runCtx)
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.workers.Wait()
+		stopHeartbeat()
+	}()
 
 	watchClient, owned := newWatchClient(s.rdb.Client(), len(names))
 	watch := rdb.NewRDB(watchClient, s.rdb.Keys())
@@ -312,7 +333,7 @@ func (s *Server) Start(ctx context.Context, mux *Mux) error {
 	go s.recovererLoop(runCtx)
 
 	s.wg.Add(1)
-	go s.heartbeaterLoop(runCtx)
+	go s.heartbeaterLoop(beatCtx)
 
 	s.wg.Add(1)
 	go s.janitorLoop(runCtx)
@@ -337,7 +358,7 @@ func (s *Server) Start(ctx context.Context, mux *Mux) error {
 // The first sweep that finds work closes the gate again, so the watchers send
 // no commands while the Server is busy.
 func (s *Server) fetchLoop(ctx context.Context) {
-	defer s.wg.Done()
+	defer s.workers.Done()
 	byWeight := s.queuesByWeight()
 	picker := newWRRPicker(s.cfg.Queues)
 	order := make([]string, 0, len(byWeight))
@@ -543,9 +564,9 @@ func (s *Server) fetchLoop(ctx context.Context) {
 					}
 				}
 			}
-			s.wg.Add(1)
+			s.workers.Add(1)
 			go func(qname, sid string, m *base.TaskMessage) {
-				defer s.wg.Done()
+				defer s.workers.Done()
 				defer func() { <-s.sem }()
 				s.trackInflight(m.ID, inflightEntry{streamID: sid, queue: qname, uniqueKey: m.UniqueKey})
 				defer s.untrackInflight(m.ID)
@@ -846,7 +867,8 @@ func (s *Server) untrackInflight(id string) {
 
 // heartbeaterLoop periodically refreshes the lease (PEL idle) and unique lock
 // TTL of every in-flight task, so a long-running task is not reclaimed by the
-// recoverer and does not lose its unique lock mid-processing.
+// recoverer and does not lose its unique lock mid-processing. Its ctx outlives
+// the one that stops the other loops: see Start.
 func (s *Server) heartbeaterLoop(ctx context.Context) {
 	defer s.wg.Done()
 	ticker := time.NewTicker(s.cfg.HeartbeatInterval)
@@ -1051,10 +1073,18 @@ func (s *Server) janitorLoop(ctx context.Context) {
 	}
 }
 
-// Shutdown stops fetching and waits for in-flight tasks to finish, bounded by
-// ctx. In-flight tasks that do not finish before ctx expires are left unacked;
-// any running Server that serves the queue reclaims them once they have been
-// idle for RecoverMinIdle, which counts as one failed attempt.
+// Shutdown stops fetching, cancels the context of running handlers and waits
+// for in-flight tasks to finish, bounded by ctx. While it waits, the heartbeat
+// keeps refreshing their leases and unique locks, so no other Server reclaims a
+// task that is still draining, however long that takes.
+//
+// If ctx expires first, Shutdown returns its error and the heartbeat stops for
+// good: the unfinished tasks are left unacked, and any running Server that
+// serves the queue reclaims them once they have been idle for RecoverMinIdle,
+// which counts as one failed attempt. A handler that is still running at that
+// point can then overlap with the new run.
+//
+// Shutdown may be called again, for example to wait longer.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s.cancel != nil {
 		s.cancel()
@@ -1068,6 +1098,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		if s.stopHeartbeat != nil {
+			s.stopHeartbeat()
+		}
 		return ctx.Err()
 	}
 }
