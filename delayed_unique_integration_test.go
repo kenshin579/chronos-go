@@ -30,9 +30,8 @@ func mustPayload(t *testing.T, args slowArgs) []byte {
 // While a unique task is still being processed, a second identical enqueue is
 // still rejected — uniqueness spans the whole in-flight lifetime and the lock is
 // released on terminal completion (not by TTL expiry). The orphan-safety TTL is
-// set comfortably larger than the processing window: M3 has no heartbeat-based
-// TTL renewal (deferred to a later milestone), so a task that outran its TTL
-// could otherwise let a duplicate slip in.
+// set comfortably larger than the processing window, so this test does not
+// depend on the heartbeat renewing the lock.
 func TestIntegration_UniqueLockHeldThroughProcessingUntilCompletion(t *testing.T) {
 	client := testutil.NewRedis(t)
 	c := NewClient(client)

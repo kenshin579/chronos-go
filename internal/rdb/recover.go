@@ -18,10 +18,11 @@ import (
 // Returned: recovered = count moved to retry; archived = the messages that were
 // dead-lettered (so the caller can fire OnDeadLetter for each).
 //
-// NOTE: Without heartbeat-based lease extension (a later milestone), a handler
-// that runs longer than minIdle can be reclaimed and reprocessed concurrently.
-// This is the at-least-once contract; set minIdle comfortably above expected
-// handler duration.
+// NOTE: The server's heartbeat calls ExtendLease to reset the idle time of
+// in-flight entries, so a handler that runs longer than minIdle is not reclaimed
+// while its server is alive. If the heartbeat stops for longer than minIdle (the
+// server died, or cannot reach Redis), the task can be reclaimed and reprocessed
+// concurrently. This is the at-least-once contract.
 func (r *RDB) Recover(ctx context.Context, qname, consumer string, minIdle time.Duration, max int) (recovered int, archived []*base.TaskMessage, err error) {
 	streamKey := r.keys.StreamKey(qname)
 
