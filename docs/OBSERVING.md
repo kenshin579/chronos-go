@@ -121,6 +121,9 @@ go run ./cmd/chronos --db 15 task rm  default <task-id>    # 삭제
 `--redis <addr>`(기본 `$REDIS_ADDR` 또는 `127.0.0.1:6379`), `--db <n>`(기본 0)로 대상 지정.
 실사용에서는 앱이 쓰는 DB에 맞춰 `--db`를 지정한다(테스트/데모는 15).
 
+`chronos.NewNamespace(rdb, "myapp")`으로 띄운 앱은 `--prefix myapp`(기본 `chronos`)을 붙여야 보인다.
+플래그는 명령 앞에 쓴다: `go run ./cmd/chronos --prefix myapp queue ls`.
+
 ---
 
 ## 2c. 스케줄러 리더 관찰

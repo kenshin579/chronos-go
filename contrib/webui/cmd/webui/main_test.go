@@ -40,3 +40,23 @@ func TestBuildClient_ModesAndErrors(t *testing.T) {
 		t.Error("cluster with empty addrs: want error")
 	}
 }
+
+func TestNewNamespace(t *testing.T) {
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
+	defer client.Close()
+
+	for prefix, want := range map[string]string{defaultPrefix: "chronos", "myapp:": "myapp"} {
+		ns, err := newNamespace(client, prefix)
+		if err != nil {
+			t.Fatalf("prefix %q: %v", prefix, err)
+		}
+		if ns.Prefix() != want {
+			t.Errorf("prefix %q = %q, want %q", prefix, ns.Prefix(), want)
+		}
+	}
+	for _, bad := range []string{"", "my{app}", "my*", "my app"} {
+		if ns, err := newNamespace(client, bad); err == nil || ns != nil {
+			t.Errorf("prefix %q: got (%v, %v), want an error", bad, ns, err)
+		}
+	}
+}
