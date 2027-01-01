@@ -1,0 +1,23 @@
+name: Action Lint
+
+# The shared workflow in kenshin579/actions checks the files in .github/workflows with actionlint and leaves the result as one pull request comment.
+# The check fails when a workflow file has an error. Minor shell script remarks are only listed in the comment.
+on:
+  pull_request:
+    paths:
+      - '.github/**'
+
+# The shared workflow cancels earlier runs with its own action-lint-... group. Using the same name here would make the two block each other.
+concurrency:
+  group: action-lint-caller-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  lint:
+    uses: kenshin579/actions/.github/workflows/action-lint.yml@main
+    with:
+      language: en
